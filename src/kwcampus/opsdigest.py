@@ -18,6 +18,13 @@ boards, servers and alarms only: no notice titles, no Discord members, no invite
   Also sent as Digest* metrics. Reading is worth a look only when it got worse: EXPIRED_WARN or more notices
   expired unread in the period, or the queue's oldest row is QUEUE_AGE_WARN_H old (half its 14-day life).
   A few expired notices are normal (a server's daily cap ran out), so those alone stay an info line;
+- reminder quality, only when there is any: D-day reminders and 마감됨 closes skipped because the facts were
+  under the embed's confidence floor (RemindSkippedUnsure, reminders.py and discord.py), 신청마감 read as 기타
+  for want of an application word near the date (DeadlineKindDowngraded), dates dropped because the text sent
+  never gave them and no image was shown (DeadlineUngrounded; a date only a poster gives is kept, from_image)
+  and deadlines two reads dated differently (FactsConflict, extract.py). An info line, never
+  a ⚠️ on its own: each is the safe side of a check (nothing wrong went out), and nobody needs to act on it
+  before the morning; a lasting rise is a prompt or model change to look at, which the daily count shows;
 - Discord delivery: jobs waiting on kw-discord, jobs in kw-discord-dlq, the sender's retries;
 - invites: the DINVITES#<date> counters of the period and the running total (DINVITES#total);
 - CloudWatch alarms named kw-*: how many times each went into ALARM in the period (DescribeAlarmHistory,
@@ -76,7 +83,8 @@ BACKLOG_WARN = 20  # jobs still waiting on kw-discord at 08:40 (nothing is colle
 EXPIRED_WARN = 3
 QUEUE_AGE_WARN_H = 7 * 24
 MAX_NAMES = 5
-EXTRACT_METRICS = ("ExtractOk", "ExtractFail", "ExtractRefused", "ExtractSkippedCap", "DiscordRetries")
+EXTRACT_METRICS = ("ExtractOk", "ExtractFail", "ExtractRefused", "ExtractSkippedCap", "DiscordRetries",
+                   "RemindSkippedUnsure", "DeadlineKindDowngraded", "DeadlineUngrounded", "FactsConflict")
 UNREAD = "확인 못 함"
 # all the notices' Query may return (infra grants just these); `read` is the read record (counts, no text),
 # extract_v marks a notice read before read records existed
@@ -296,6 +304,16 @@ def reading_line(b: dict | None, rq: dict | None) -> str:
             f"큐 {rq['queue']}(가장 오래 {rq['oldest_h']}시간) · 못 읽고 만료 {r['expired']} · 다시 읽기 남음 {rest}")
 
 
+def quality_line(x: dict | None) -> str:
+    """Reminder quality (see the module docstring): "" when every count is 0 or the metrics couldn't be read."""
+    if x is None:
+        return ""
+    counts = [(label, int(x.get(name) or 0)) for label, name in (
+        ("확신 부족으로 알림·마감됨 건너뜀", "RemindSkippedUnsure"), ("신청마감→기타", "DeadlineKindDowngraded"),
+        ("본문에 없어 버린 날짜", "DeadlineUngrounded"), ("날짜 엇갈림", "FactsConflict"))]
+    return " · ".join(f"{label} {n}" for label, n in counts) if any(n for _, n in counts) else ""
+
+
 def reading_worse(b: dict, rq: dict) -> bool:
     """EXPIRED_WARN or more notices expired unread in the period, or a page queue row a week old."""
     return b["read"]["expired"] >= EXPIRED_WARN or rq["oldest_h"] >= QUEUE_AGE_WARN_H
@@ -314,9 +332,11 @@ def compose(label: str, b: dict | None, x: dict | None, q: dict | None, inv: dic
             and q is not None and q["dead"] == 0 and q["waiting"] < BACKLOG_WARN
             and inv is not None and alarm_counts == {}
             and (not reading or (rq is not None and not reading_worse(b, rq))))
+    quality = quality_line(x)
     if fine:
         first = f"✅ {label} 이상 없음 · 새 공지 {b['new']} · 초대 {inv['period']}"
-        return (first + f"\n읽기: {reading_line(b, rq)}" if reading else first), True
+        text = first + f"\n읽기: {reading_line(b, rq)}" if reading else first
+        return (text + f"\n알림 품질: {quality}" if quality else text), True
     lines = [f"⚠️ {label} 확인할 게 있어요"]
     lines.append("- 게시판: " + (UNREAD if b is None else " · ".join((
         f"꺼짐 {len(b['off'])}{_names(b['off'])}", f"잠시 멈춤 {len(b['paused'])}{_names(b['paused'])}",
@@ -325,6 +345,8 @@ def compose(label: str, b: dict | None, x: dict | None, q: dict | None, inv: dic
                                 f"완료 {x['ExtractOk']} · 실패 {failed} · 한도로 미룸 {x['ExtractSkippedCap']}"))
     if reading or b is None:
         lines.append("- 읽기 상태: " + reading_line(b, rq))
+    if quality:
+        lines.append("- 알림 품질: " + quality)
     lines.append("- 디스코드: " + (UNREAD if q is None else
                                f"대기 {q['waiting']} · 실패 {q['dead']}"
                                + ("" if x is None else f" · 재시도 {x['DiscordRetries']}")))

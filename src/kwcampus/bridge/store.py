@@ -18,7 +18,11 @@
   PAIRS#<uid>#<hour> META          connection codes this device got in that hour (TTL 2 h)
   RESULT#<req>     META            slot opened per request; the PC agent's AES-GCM ciphertext until the bridge
                                    reads it, then only its hash, so a retried post is answered (TTL 2 min)
+  DEV#<uid>        BREAKER         agent timeouts in a row on connection `conn`, last_timeout (TTL
+                                   BREAKER_OPEN_S): from BREAKER_FAILS on, requests fail fast until the PC
+                                   answers again, reconnects, or BREAKER_OPEN_S has passed
   INFLIGHT#<uid>   META            agent requests open right now for this device (TTL 60 s)
+  INFLIGHT#I#<h>   META            the same, summed over every device of invite hash <h> (TTL 60 s)
   RATE#<uid>#<min> META            agent requests sent in that minute (TTL 2 min)
   SIG#<sha256>     META            device signature already used, keyed by its r value (TTL 10 min)
 
@@ -29,10 +33,12 @@ from __future__ import annotations
 
 import hashlib
 import os
+import threading
 import time
 
 import boto3
 from boto3.dynamodb.conditions import Key
+from botocore.config import Config
 from botocore.exceptions import ClientError
 
 BRIDGE_TABLE = os.environ.get("KW_BRIDGE_TABLE", "kw-bridge")
@@ -48,10 +54,20 @@ CLIENT_PENDING_TTL = 7 * 86400  # a registration nobody finished authorizing goe
 CLIENT_TTL = 365 * 86400
 MAX_RESULT_CHARS = 300_000  # DynamoDB items stop at 400 KB
 INFLIGHT_TTL = 60  # longer than any one agent request (SNAPSHOT_WAIT_S), so a lost release heals itself
+BREAKER_FAILS = 2  # agent timeouts in a row on one connection that open the device's breaker
+BREAKER_OPEN_S = 300  # how long it stays open after the last timeout
+
+# Short timeouts and few retries: a stuck DynamoDB or API Gateway call must end well inside the bridge's
+# request deadline (requestlog.REQUEST_DEADLINE_S). max_attempts counts the retries: 3 tries at most.
+AWS_CONFIG = Config(connect_timeout=2, read_timeout=5, retries={"max_attempts": 2, "mode": "standard"})
+_local = threading.local()  # boto3 resources aren't thread-safe: one per thread, kept for the container's life
 
 
 def table():
-    return boto3.resource("dynamodb").Table(BRIDGE_TABLE)
+    dynamodb = getattr(_local, "dynamodb", None)
+    if dynamodb is None:
+        dynamodb = _local.dynamodb = boto3.resource("dynamodb", config=AWS_CONFIG)
+    return dynamodb.Table(BRIDGE_TABLE)
 
 
 def _now() -> int:
@@ -370,6 +386,11 @@ def close_request(t, uid: str) -> None:
                  ConditionExpression="n > :zero", ExpressionAttributeValues={":one": 1, ":zero": 0})
 
 
+def invite_key(invite_hash: str) -> str:
+    """The key open_request/close_request count an invite's devices under, together (INFLIGHT#I#<hash>)."""
+    return f"I#{invite_hash}"
+
+
 def count_request(t, uid: str, per_minute: int) -> bool:
     """True while this device has sent fewer than per_minute agent requests this minute."""
     now = _now()
@@ -384,3 +405,40 @@ def use_once(t, key: str, ttl_s: int) -> bool:
     """True the first time `key` is seen within ttl_s."""
     return _conditional(t.put_item, Item={"PK": f"SIG#{key}", "SK": "META", "ttl": _now() + ttl_s},
                         ConditionExpression="attribute_not_exists(PK)")
+
+
+# breaker per device ---------------------------------------------------------------
+
+def get_breaker(t, uid: str) -> dict | None:
+    return t.get_item(Key={"PK": f"DEV#{uid}", "SK": "BREAKER"}).get("Item")
+
+
+def breaker_open(row: dict | None, conn: str) -> bool:
+    """True while the device's last BREAKER_FAILS or more agent requests on this connection timed out, the last
+    one less than BREAKER_OPEN_S ago. A new connection (the PC woke up or restarted) starts closed."""
+    return (bool(row) and row.get("conn") == conn and int(row.get("fails", 0)) >= BREAKER_FAILS
+            and _now() - int(row.get("last_timeout", 0)) < BREAKER_OPEN_S)
+
+
+def agent_timed_out(t, uid: str, conn: str, window_s: int) -> None:
+    """Count one more timeout in a row on this connection; one on another connection, or after BREAKER_OPEN_S
+    without any, starts again at 1. Timeouts less than window_s (one agent wait) after the last counted one are
+    the same silence seen by requests that were waiting together (today_briefing asks twice at once): not counted."""
+    now, key = _now(), {"PK": f"DEV#{uid}", "SK": "BREAKER"}
+    names = {"#ttl": "ttl"}
+    values = {":conn": conn, ":since": now - BREAKER_OPEN_S}
+    if _conditional(t.update_item, Key=key, UpdateExpression="SET fails = fails + :one, last_timeout = :now, #ttl = :exp",
+                    ConditionExpression="conn = :conn AND last_timeout > :since AND last_timeout < :fresh",
+                    ExpressionAttributeNames=names,
+                    ExpressionAttributeValues={**values, ":now": now, ":exp": now + BREAKER_OPEN_S, ":one": 1,
+                                               ":fresh": now - window_s}):
+        return
+    # a fresh row unless this connection's last timeout is still within the window (then it's already counted)
+    _conditional(t.put_item, Item={**key, "conn": conn, "fails": 1, "last_timeout": now, "ttl": now + BREAKER_OPEN_S},
+                 ConditionExpression="attribute_not_exists(PK) OR conn <> :conn OR last_timeout <= :since",
+                 ExpressionAttributeValues=values)
+
+
+def agent_answered(t, uid: str) -> None:
+    """The PC answered: its breaker closes. Conditional, so with no row nothing is written."""
+    _conditional(t.delete_item, Key={"PK": f"DEV#{uid}", "SK": "BREAKER"}, ConditionExpression="attribute_exists(PK)")

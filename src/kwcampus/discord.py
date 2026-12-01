@@ -29,7 +29,9 @@ posting so an SQS retry never posts the same notice twice.
 - remind (reminders.py, weekday mornings): a reply under the notice's message, "⏰ 신청 마감 D-3 ·
   11/18(수) 24:00까지", mentioning nobody. Each D-level is claimed in the delivery record (remind_d3, remind_d1)
   before posting, so it goes out at most once; nothing goes out when the notice's 신청마감 changed
-  since the job was made, or the message is gone (that level is then marked gone).
+  since the job was made, or the message is gone (that level is then marked gone). Neither a reminder nor a
+  close acts on facts the embed wouldn't show (extract.sure: under its confidence floor, or a 신청마감 two
+  reads dated differently): "unsure", counted in RemindSkippedUnsure.
 - ops (opsdigest.py, rulewatch.py): a short operator message to the private #운영 channel (the "ops"
   key of /kw/discord/channels) and nowhere else, mentioning nobody. Its id becomes the message nonce, so
   an SQS retry within Discord's nonce window doesn't post it twice. No channel set yet: dropped.
@@ -81,7 +83,7 @@ from kwcampus.discordapi import (
 )
 from kwcampus.discordapi import call as _discord
 from kwcampus.embeds import FILL_WINDOW, render, risky, when_label
-from kwcampus.extract import next_application, parse_at
+from kwcampus.extract import next_application, parse_at, sure
 from kwcampus.obs import log, metrics
 from kwcampus.routing import URGENT, is_urgent, topic_for, urgent_source
 
@@ -467,6 +469,8 @@ def _claim_remind(delivery, dkey: dict, level: int, now: datetime) -> str | None
 
 
 def _remind(job, item, dkey, record, delivery, token, send, now) -> str:
+    if not sure(item.get("extracted"), "신청마감"):
+        return "unsure"  # re-read since the job was made, and not sure enough to remind of (the embed's floor)
     deadline = next_application(item.get("extracted"), now.astimezone(KST).date())
     if deadline is None or deadline["at"] != job.get("at"):
         return "deadline_changed"  # re-read since the job was made; tomorrow's run decides again
@@ -516,6 +520,8 @@ def _remind(job, item, dkey, record, delivery, token, send, now) -> str:
 def _close(job, item, dkey, record, delivery, token, send, now) -> str:
     """Grey the embed once the notice's last 신청마감 (job["at"]) has passed; quiet, once."""
     facts = item.get("extracted")
+    if not sure(facts, "신청마감"):
+        return "unsure"  # facts the embed wouldn't show: no 마감됨 from them
     today = now.astimezone(KST).date()
     still = [d for d in (facts.get("deadlines") or [] if isinstance(facts, dict) else [])
              if d.get("kind") == "신청마감" and d.get("at") == job.get("at")]
@@ -699,5 +705,6 @@ def handler(event, context, sleep=time.sleep):
         _come_back_after(postponed, limited)
     log("discord_done", **outcomes, retries=len(failures))
     metrics(DiscordPosted=outcomes.get("posted", 0), DiscordEditNotes=outcomes.get("edited_replied", 0),
-            DiscordReminders=outcomes.get("reminded", 0), DiscordRetries=len(failures))
+            DiscordReminders=outcomes.get("reminded", 0), DiscordRetries=len(failures),
+            RemindSkippedUnsure=outcomes.get("unsure", 0))
     return {"batchItemFailures": failures}

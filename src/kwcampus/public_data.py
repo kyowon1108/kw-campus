@@ -14,11 +14,16 @@ the department set) is a category too: its college's board, only the rows of tha
 the college-wide ones (no department, or the college's own name). Of a notice posted both college-wide
 and for the department, the department's copy comes back; other departments' copies never do.
 
-A notice whose page was read (extract.py) also carries "extracted" (deadlines, 대상, 자격, 신청 방법,
-금액, 문의 부서, as a model read them) and "deadline": the earliest 신청마감 still ahead, else the
-earliest deadline still ahead, else the earliest one. One read only in part also carries "read":
-{"status": partial | pending | failed | title_only | privacy_skip, "missing": [body, images, files]}, so an
-assistant can send students to the original poster. Rows without them keep their old shape.
+A notice whose page text was read (extract.py) in full, with facts sure enough (extract.sure, the floor the
+Discord embed uses), also carries "extracted" (deadlines, 대상, 자격, 신청 방법, 금액, 문의 부서, as a model
+read them), "deadline" and "deadline_kind": only a 마감 (extract.DEADLINE_KINDS: 신청마감, 서류마감) is called
+one, the earliest 신청마감 still ahead, else the earliest 마감 still ahead, else the earliest one; a notice with
+only events or other dates has "deadline": null. Its "extracted" deadlines keep their kinds. One read only in
+part also carries "read": {"status": partial | pending | failed | title_only | privacy_skip, "missing": [body,
+images, files]}, so an assistant can send students to the original poster. A row whose text was read in full keeps
+its facts even if some images or files were skipped (complete, body_only, privacy_skip); a partial, failed or
+pending one, and one whose facts are unsure, has the title, link and dates only (no "extracted", no "deadline").
+A date or amount only a poster gave carries "from_image": true (a deadline) or "amount_from_image": true. Rows without them keep their old shape.
 open_only / deadline_after keep only notices whose deadline is today or later (KST) / on or after a day.
 search also looks in those facts as served (masked), title and department matches first.
 """
@@ -239,6 +244,14 @@ def _today() -> date:
     return datetime.now(UTC).astimezone(KST).date()
 
 
+def _body_read(item: dict) -> bool:
+    """The page's text was read in full (extract.SETTLED: complete, body_only, privacy_skip), even if some of its
+    images or files were skipped; or nothing is recorded (rows from before read records). Not while a read is
+    partial, failed or pending."""
+    read = item.get("read") if isinstance(item.get("read"), dict) else None
+    return not read or (not extract.pending(read) and "retry_at" not in read and read.get("status") in extract.SETTLED)
+
+
 def public_view(item: dict) -> dict:
     """Only fields meant for readers; internal flags (seed, hashes, ttl) stay in the table."""
     cid = str(item.get("category_id", ""))
@@ -253,11 +266,15 @@ def public_view(item: dict) -> dict:
         "pinned": bool(item.get("pinned")),
         "url": str(item.get("url", "")),
     }
-    if isinstance(item.get("extracted"), dict):
+    gaps = extract.read_gaps(item)  # read only in part: the original may hold more (a poster, a form)
+    if extract.sure(item.get("extracted")) and _body_read(item):  # else title, link and dates only
         facts = extract.public_facts(item)
-        row["deadline"] = extract.deadline_of(facts, _today())
+        deadline = extract.deadline_of(
+            {"deadlines": [d for d in facts["deadlines"] if d["kind"] in extract.DEADLINE_KINDS]}, _today())
+        row["deadline"] = deadline
+        row["deadline_kind"] = deadline["kind"] if deadline else None
         row["extracted"] = facts
-    if gaps := extract.read_gaps(item):  # read only in part: the original may hold more (a poster, a form)
+    if gaps:
         row["read"] = gaps
     return row
 

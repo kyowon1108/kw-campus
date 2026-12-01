@@ -2,17 +2,24 @@
 
 from __future__ import annotations
 
+import functools
 import time
 
 import boto3
+from botocore.config import Config
 from botocore.exceptions import ClientError
 
 _CACHE: dict[str, tuple[float, str | None]] = {}
 _TTL_S = 60
+# A slow SSM must not eat the bridge's request deadline or a collector run: short timeouts, at most 3 tries
+# (max_attempts counts the retries). The same values as bridge/store.AWS_CONFIG.
+_CONFIG = Config(connect_timeout=2, read_timeout=5, retries={"max_attempts": 2, "mode": "standard"})
 
 
+@functools.cache
 def _client():
-    return boto3.client("ssm")
+    """One client per container: clients are thread-safe, and making one costs more than the call."""
+    return boto3.client("ssm", config=_CONFIG)
 
 
 def get(name: str, *, decrypt: bool = False, ttl_s: float = _TTL_S) -> str | None:

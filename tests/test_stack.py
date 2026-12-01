@@ -44,6 +44,14 @@ def test_functions_and_tables(tmp_path):
     })
 
 
+def test_point_in_time_recovery_on_the_public_and_delivery_tables_only(tmp_path):
+    tables = {r["Properties"]["TableName"]: r["Properties"]
+              for r in template(tmp_path).find_resources("AWS::DynamoDB::Table").values()}
+    for name in ("kw-public", "kw-delivery"):
+        assert tables[name]["PointInTimeRecoverySpecification"] == {"PointInTimeRecoveryEnabled": True}, name
+    assert "PointInTimeRecoverySpecification" not in tables["kw-bridge"]
+
+
 def test_tables_refuse_deletes_and_the_bridge_table_keeps_no_backups(tmp_path):
     tables = {r["Properties"]["TableName"]: (r["Properties"], r.get("DeletionPolicy"))
               for r in template(tmp_path).find_resources("AWS::DynamoDB::Table").values()}
@@ -282,7 +290,8 @@ def test_result_function_and_bridge_4xx_raise_alarms(tmp_path):
 def test_agent_outcome_alarms_match_the_bridge_counters(tmp_path):
     """The bridge app emits AgentOutcomeTimeout and AgentOutcomeUnexpected (KwCampus, no dimensions)."""
     alarms = {a["Properties"]["MetricName"]: a["Properties"]
-              for a in template(tmp_path).find_resources("AWS::CloudWatch::Alarm").values()}
+              for a in template(tmp_path).find_resources("AWS::CloudWatch::Alarm").values()
+              if "MetricName" in a["Properties"]}  # the heartbeat is metric math
     for metric, name in (("AgentOutcomeTimeout", "kw-bridge-agent-timeouts"),
                          ("AgentOutcomeUnexpected", "kw-bridge-agent-unexpected")):
         a = alarms[metric]
@@ -529,3 +538,71 @@ def test_alarms_reach_the_ops_channel_through_their_own_small_function(tmp_path)
     from kwcampus import opsalarm
 
     assert opsalarm.ALARM_MARK == "MARK#alarm/"
+
+
+def test_only_the_reminders_retry_once(tmp_path):
+    """reminders: one retry on a failed invoke (the schedule) and on a failed run (Lambda's async retry); the
+    sender records each level and close in kw-delivery, so a repeat posts nothing twice. Everything else: none."""
+    t = template(tmp_path)
+    retries = {s["Properties"]["Name"]: s["Properties"]["Target"]["RetryPolicy"]["MaximumRetryAttempts"]
+               for s in t.find_resources("AWS::Scheduler::Schedule").values()}
+    assert retries.pop("kw-remind-tick") == 1 and set(retries.values()) == {0}
+    configs = {c["Properties"]["FunctionName"]["Ref"]: c["Properties"]
+               for c in t.find_resources("AWS::Lambda::EventInvokeConfig").values()}
+    reminders = next(n for n, f in t.find_resources("AWS::Lambda::Function").items()
+                     if f["Properties"]["FunctionName"] == "kw-reminders")
+    assert configs[reminders]["MaximumRetryAttempts"] == 1
+
+
+def test_campus_reads_only_the_collector_switch(tmp_path):
+    """campus.py reads /kw/collector/enabled alone; /kw/collector/* also holds the extraction API keys."""
+    from kwcampus import campus
+    from kwcampus.config import COLLECTOR_ENABLED_PARAM
+
+    assert campus.COLLECTOR_ENABLED_PARAM == COLLECTOR_ENABLED_PARAM == "/kw/collector/enabled"
+    statements = policy_of(template(tmp_path), "CampusServiceRole")["Properties"]["PolicyDocument"]["Statement"]
+    ssm = [s for s in statements if "ssm:GetParameter" in str(s["Action"])]
+    assert len(ssm) == 1 and ssm[0]["Resource"]["Fn::Join"][1][-1] == ":parameter/kw/collector/enabled"
+    assert "/kw/collector/*" not in str(statements)
+
+
+def test_websocket_function_touches_only_device_connection_and_signature_rows(tmp_path):
+    """ws.py: GetItem/PutItem/UpdateItem/DeleteItem on DEV#, CONN# and SIG# rows; no Query, no other rows."""
+    statements = policy_of(template(tmp_path), "BridgeWsServiceRole")["Properties"]["PolicyDocument"]["Statement"]
+    dynamo = [s for s in statements if "dynamodb:" in str(s["Action"])]
+    assert len(dynamo) == 1
+    assert sorted(dynamo[0]["Action"]) == ["dynamodb:DeleteItem", "dynamodb:GetItem", "dynamodb:PutItem",
+                                           "dynamodb:UpdateItem"]
+    assert dynamo[0]["Condition"] == {"ForAllValues:StringLike": {"dynamodb:LeadingKeys": ["DEV#*", "CONN#*", "SIG#*"]}}
+
+
+def test_collector_code_errors_campus_parse_empty_and_breaker_alarms(tmp_path):
+    alarms = {a["Properties"]["AlarmName"]: a["Properties"]
+              for a in template(tmp_path).find_resources("AWS::CloudWatch::Alarm").values()}
+    for name, metric, period, threshold in (("kw-collector-code-error", "CollectorCodeError", 3600, 1),
+                                            ("kw-campus-parse-empty", "CampusParseEmpty", 3600, 1),
+                                            ("kw-bridge-agent-breaker", "AgentOutcomeBreaker", 900, 10)):
+        a = alarms[name]
+        assert (a["Namespace"], a["MetricName"], a["Statistic"]) == ("KwCampus", metric, "Sum"), name
+        assert (a["Period"], a["Threshold"]) == (period, threshold), name
+        assert a["AlarmActions"] == [{"Ref": "Alarms04B5A0BF"}], name
+
+
+def test_collector_heartbeat_alarms_on_two_weekday_daytime_hours_without_list_requests(tmp_path):
+    """Fetched (every main-board list request) summed per hour; outside weekdays 09-19 KST (UTC 00-09) the series
+    is 1, so only daytime hours with no request breach."""
+    a = {a["Properties"]["AlarmName"]: a["Properties"]
+         for a in template(tmp_path).find_resources("AWS::CloudWatch::Alarm").values()}["kw-collector-heartbeat"]
+    assert (a["Threshold"], a["EvaluationPeriods"], a["DatapointsToAlarm"]) == (1, 2, 2)
+    assert a["ComparisonOperator"] == "LessThanThreshold" and a["TreatMissingData"] == "notBreaching"
+    assert a["AlarmActions"] == [{"Ref": "Alarms04B5A0BF"}]
+    queries = {q["Id"]: q for q in a["Metrics"]}
+    assert queries["expr_1"]["Expression"] == "IF(DAY(m) <= 5 AND HOUR(m) <= 9, m, 1)"
+    stat = queries["m"]["MetricStat"]
+    assert (stat["Metric"]["Namespace"], stat["Metric"]["MetricName"], stat["Stat"], stat["Period"]) == (
+        "KwCampus", "Fetched", "Sum", 3600)
+    assert queries["m"]["ReturnData"] is False
+    # KST weekday 09:00-18:59 is UTC 00:00-09:59 on the same weekday; the list runs are 09:00-18:40 KST
+    import kw_campus_stack
+
+    assert kw_campus_stack.COLLECT_SCHEDULE == "cron(0/20 9-18 ? * MON-FRI *)"

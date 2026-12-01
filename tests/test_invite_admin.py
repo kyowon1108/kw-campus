@@ -3,6 +3,7 @@ KW_INVITES_SSM=0 switch, and the admin-only /초대회수 and /초대현황 comm
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 from pathlib import Path
@@ -219,8 +220,9 @@ def test_a_withdrawal_is_audited_by_admin_without_the_member_or_hashes(env, tabl
     assert out["statusCode"] == 200 and "1개를 회수했어요" in json.loads(out["body"])["data"]["content"]
     logs = capsys.readouterr().out
     audit = [json.loads(line) for line in logs.splitlines() if '"invites_revoked"' in line]
-    assert audit == [{"event": "invites_revoked", "by": ADMIN, "withdrawn": 1}]
-    assert MEMBER not in logs and invites.digest(token) not in logs and token not in logs
+    by = hashlib.sha256(ADMIN.encode()).hexdigest()[:12]  # who, without the admin's Discord id
+    assert audit == [{"event": "invites_revoked", "by": by, "withdrawn": 1}]
+    assert ADMIN not in logs and MEMBER not in logs and invites.digest(token) not in logs and token not in logs
     assert '"outcome": "revoked"' in logs
 
 

@@ -129,6 +129,7 @@ def handler(event, context):
         out = run(now, table, clock=clock)
     except Exception as e:  # noqa: BLE001 - the other servers must still get their turn
         log("main_error", error=e.__class__.__name__)
+        metrics(CollectorCodeError=1)  # swallowed, so Lambda Errors stays 0: alarm kw-collector-code-error
         out = {"status": "error"}
         try:  # but only with the kill switch known to be on (cached by then, unless its read failed)
             if not params.is_true(COLLECTOR_ENABLED_PARAM):
@@ -143,5 +144,6 @@ def handler(event, context):
                 out = {**out, name: source.collect(now, table, clock=clock, time_left=time_left)}
             except Exception as e:  # noqa: BLE001 - one site's trouble must not fail the main run or the others
                 log(f"{name}_error", error=e.__class__.__name__)
+                metrics(CollectorCodeError=1)
                 out = {**out, name: {"status": "error"}}
     return out

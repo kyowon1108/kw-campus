@@ -164,7 +164,8 @@ def test_a_new_post_shows_target_how_and_deadline_when_the_facts_are_there_and_s
     only_date = notice(extracted={"deadlines": [{"kind": "신청마감", "at": "2026-11-18", "text": ""}],
                                   "confidence": Decimal("0.8")})
     assert "description" not in embed_of(only_date) and embed_of(only_date)["fields"][-1]["value"] == "11/18(수)"
-    assert embeds.shown_facts(only_date, POST_AT.date()) == {"target": "", "how": "", "deadline": "2026-11-18"}
+    assert embeds.shown_facts(only_date, POST_AT.date()) == {"target": "", "how": "", "deadline": "2026-11-18",
+                                                                 "kind": "신청마감"}
 
 
 def test_no_facts_without_them_when_unsure_or_for_a_title_that_may_name_someone():
@@ -387,7 +388,7 @@ def test_reminders_run_weekday_mornings_with_only_what_they_need(tmp_path):
         "Environment": {"Variables": Match.object_like({"KW_DISCORD_QUEUE_URL": Match.any_value()})}})
     t.has_resource_properties("AWS::Scheduler::Schedule", {
         "Name": "kw-remind-tick", "ScheduleExpression": "cron(30 8 ? * MON-FRI *)",
-        "ScheduleExpressionTimezone": "Asia/Seoul", "Target": {"RetryPolicy": {"MaximumRetryAttempts": 0}}})
+        "ScheduleExpressionTimezone": "Asia/Seoul", "Target": {"RetryPolicy": {"MaximumRetryAttempts": 1}}})
     policy = str(next(p for n, p in t.find_resources("AWS::IAM::Policy").items() if n.startswith("RemindersServiceRole")))
     assert "/kw/collector/notify" in policy and "sqs:SendMessage" in policy and "dynamodb:Query" in policy
     assert "/kw/discord" not in policy and "PutItem" not in policy and "Delivery" not in policy
@@ -411,3 +412,45 @@ def test_page_runs_and_extraction_alarms(tmp_path):
     collector = str(next(p for n, p in t.find_resources("AWS::IAM::Policy").items() if n.startswith("CollectorServiceRole")))
     assert "bedrock" not in collector and "/kw/collector/*" in collector  # the API keys live under /kw/collector
     assert "bedrock" not in json.dumps(t.to_json())
+
+
+# --- the embed's confidence floor: no reminder, no 마감됨 from facts it wouldn't show -----------------------
+
+def test_facts_under_the_embeds_floor_get_no_reminder_and_no_close(aws, capsys):
+    unsure = {**notice()["extracted"], "confidence": Decimal("0.6")}  # 0.6: shown_facts hides it (0.7)
+    split = {**notice()["extracted"], "conflict": ["신청마감"]}  # two reads dated the 신청마감 differently
+    assert embeds.shown_facts(notice(extracted=unsure), POST_AT.date()) is None
+    assert embeds.shown_facts(notice(extracted=split), POST_AT.date())["deadline"] == "2026-11-12"  # not AT
+    sunday, thursday = date(2026, 11, 15), date(2026, 11, 19)  # D-3, and the day after AT
+    assert [j["action"] for j in reminders.jobs_for([notice()], sunday, now_ts=0)] == ["remind"]
+    assert [j["action"] for j in reminders.jobs_for([notice()], thursday, now_ts=0)] == ["close"]
+    capsys.readouterr()
+    for facts in (unsure, split):
+        assert reminders.jobs_for([notice(extracted=facts)], sunday, now_ts=0) == []
+        assert reminders.jobs_for([notice(extracted=facts)], thursday, now_ts=0) == []
+    assert capsys.readouterr().out.count('"RemindSkippedUnsure": 1') == 4
+
+    # the sender checks again: the facts were re-read as unsure after the job was made
+    posted(aws, extracted=unsure)
+    fake = FakeDiscord()
+    assert run(aws, JOB, fake) == "unsure"
+    close = {"action": "close", "key": KEY, "channel": "scholarship", "at": AT}
+    assert run(aws, close, fake, datetime(2026, 11, 18, 23, 30, tzinfo=UTC)) == "unsure"
+    assert fake.calls == []
+    record = aws["delivery"].get_item(Key={"PK": "SRC#kw-notice|N#1001", "SK": "CH#scholarship"})["Item"]
+    assert "remind_d3" not in record and "closing_at" not in record and "closed_on" not in record
+
+
+def test_a_poster_only_deadline_is_shown_and_reminded_and_a_conflict_skips_only_its_kind():
+    poster = {**notice()["extracted"], "sources_used": ["images"],
+              "deadlines": [{"kind": "신청마감", "at": AT, "text": "", "from_image": True}]}
+    assert embeds.shown_facts(notice(extracted=poster), POST_AT.date())["deadline"] == AT
+    assert [j["action"] for j in reminders.jobs_for([notice(extracted=poster)], date(2026, 11, 15), now_ts=0)] == [
+        "remind"]
+    # two reads dated the 서류마감 differently: the 신청마감 is still shown and reminded of
+    split = {**notice()["extracted"], "conflict": ["서류마감"],
+             "deadlines": [*notice()["extracted"]["deadlines"], {"kind": "서류마감", "at": "2026-11-16", "text": ""},
+                           {"kind": "서류마감", "at": "2026-11-17", "text": ""}]}
+    assert embeds.shown_facts(notice(extracted=split), POST_AT.date())["deadline"] == AT
+    assert [j["action"] for j in reminders.jobs_for([notice(extracted=split)], date(2026, 11, 15), now_ts=0)] == [
+        "remind"]

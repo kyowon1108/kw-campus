@@ -25,7 +25,7 @@ COLLECT_SCHEDULE = "cron(0/20 9-18 ? * MON-FRI *)"
 # before (에브리타임, 2026-11). No weekend run: none of the first 309 notices was posted on a weekend.
 EXTRA_COLLECT_SCHEDULES = {"CollectEveningSchedule": ("kw-collector-evening", "cron(0 21 ? * MON-FRI *)")}
 # Ten minutes after each daytime list run: read queued notice pages (one per server, from the day's
-# spare requests) and pull facts out of them with OpenAI (extract.py).
+# spare requests) and pull facts out of them with Claude, OpenAI only as the fallback (extract.py).
 PAGES_SCHEDULE = "cron(10/20 9-18 ? * MON-FRI *)"
 # Every night, weekends too, 22:00-23:40 KST every 20 minutes: the sweep reads again older notices with no
 # finished read (sweep.py), from what the day left each server after its last list run (21:00).
@@ -80,7 +80,10 @@ class KwCampusStack(cdk.Stack):
         invites_ssm = str(self.node.try_get_context("invitesSsm")).strip() != "0"
 
         # deletion_protection: RETAIN only covers stack deletes; this also refuses a console or CLI
-        # delete-table, which nothing could undo (none of the tables has point-in-time recovery).
+        # delete-table. Point-in-time recovery (35 days) on kw-public and kw-delivery only: notices, read
+        # records and delivery records, none of them personal; a bad write or a bug can be rolled back. Never on
+        # kw-bridge (below).
+        pitr = ddb.PointInTimeRecoverySpecification(point_in_time_recovery_enabled=True)
         public = ddb.Table(
             self, "Public",
             table_name="kw-public",
@@ -91,6 +94,7 @@ class KwCampusStack(cdk.Stack):
             stream=ddb.StreamViewType.NEW_AND_OLD_IMAGES,
             removal_policy=cdk.RemovalPolicy.RETAIN,
             deletion_protection=True,
+            point_in_time_recovery_specification=pitr,
         )
         delivery = ddb.Table(
             self, "Delivery",
@@ -101,6 +105,7 @@ class KwCampusStack(cdk.Stack):
             time_to_live_attribute="ttl",
             removal_policy=cdk.RemovalPolicy.RETAIN,
             deletion_protection=True,
+            point_in_time_recovery_specification=pitr,
         )
         # Bridge bookkeeping only: device public keys, OAuth clients/codes/refresh tokens, live
         # WebSocket connections, and 2-minute ciphertext. No KLAS credentials or plaintext data.
@@ -169,8 +174,10 @@ class KwCampusStack(cdk.Stack):
         dispatcher = fn("Dispatcher", "kwcampus.dispatcher.handler", 30, {"KW_DISCORD_QUEUE_URL": queue.queue_url})
         sender = fn("DiscordSender", "kwcampus.discord.handler", 60)
         campus = fn("Campus", "kwcampus.campus.handler", 150, retries=0)
+        # One retry, on a failed run (Lambda's async retry) and on a failed invoke (the schedule's retry policy,
+        # below): the sender records each D-day level and each close in kw-delivery, so a repeated job is a no-op.
         reminders = fn("Reminders", "kwcampus.reminders.handler", 60, {"KW_DISCORD_QUEUE_URL": queue.queue_url},
-                       retries=0)
+                       retries=1, max_event_age=cdk.Duration.hours(1))
         # #운영: the morning digest (counts only) and the weekly regulation / 학사안내 change watcher. Both put
         # "ops" jobs on the Discord queue; the sender posts them, so neither holds a Discord secret.
         ops_digest = fn("OpsDigest", "kwcampus.opsdigest.handler", 60, {
@@ -191,7 +198,7 @@ class KwCampusStack(cdk.Stack):
                         extra_env={**web_env, "KW_BRIDGE_TABLE": bridge_table.table_name})
 
         # collector: kw-public only, its own switches, no Discord secrets. /kw/collector/* also holds the
-        # OpenAI key (SecureString, aws/ssm key, decrypted through SSM) and the extraction cap.
+        # Anthropic and OpenAI keys (SecureString, aws/ssm key, decrypted through SSM) and the extraction cap.
         public.grant_read_write_data(collector)
         collector.add_to_role_policy(iam.PolicyStatement(
             actions=["ssm:GetParameter"], resources=[f"{ssm_arn}/kw/collector/*"]))
@@ -306,10 +313,11 @@ class KwCampusStack(cdk.Stack):
         discord_api.add_stage("DiscordDefaultStage", stage_name="$default", auto_deploy=True,
                               throttle=apigw.ThrottleSettings(rate_limit=20, burst_limit=40))
 
-        # campus data: same table and switch as the collector
+        # campus data: same table and switch as the collector; the switch is the one parameter campus.py reads
+        # (not /kw/collector/*, which holds the extraction API keys)
         public.grant_read_write_data(campus)
         campus.add_to_role_policy(iam.PolicyStatement(
-            actions=["ssm:GetParameter"], resources=[f"{ssm_arn}/kw/collector/*"]))
+            actions=["ssm:GetParameter"], resources=[f"{ssm_arn}/kw/collector/enabled"]))
 
         # public MCP: read-only on kw-public, its own token list, and one look at an invite row each
         # (a Discord-issued invite is a token too: invites.check)
@@ -330,7 +338,12 @@ class KwCampusStack(cdk.Stack):
         # bridge: WebSocket for PC agents, HTTP for OAuth + personal MCP + pages and downloads
         bridge_env = {"KW_BRIDGE_TABLE": bridge_table.table_name}
         bridge_ws = fn("BridgeWs", "kwcampus.bridge.ws.handler", 10, extra_env=bridge_env)
-        bridge_table.grant_read_write_data(bridge_ws)
+        # Only the rows ws.py touches: the device row (signature check, last_seen) and its CONN# rows, the
+        # CONN# lookup row, and SIG# (a signature used once). No queries, no OAuth rows, no results.
+        bridge_ws.add_to_role_policy(iam.PolicyStatement(
+            actions=["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:DeleteItem"],
+            resources=[bridge_table.table_arn],
+            conditions={"ForAllValues:StringLike": {"dynamodb:LeadingKeys": ["DEV#*", "CONN#*", "SIG#*"]}}))
         ws_integration = apigw_int.WebSocketLambdaIntegration
         ws_api = apigw.WebSocketApi(
             self, "BridgeWsApi", api_name="kw-bridge-ws",
@@ -417,7 +430,8 @@ class KwCampusStack(cdk.Stack):
                 target=scheduler.CfnSchedule.TargetProperty(
                     arn=target.function_arn,
                     role_arn=schedule_role.role_arn,
-                    retry_policy=scheduler.CfnSchedule.RetryPolicyProperty(maximum_retry_attempts=0),
+                    retry_policy=scheduler.CfnSchedule.RetryPolicyProperty(
+                        maximum_retry_attempts=1 if target is reminders else 0),
                 ),
             )
         collector_runs = {"CollectSchedule": ("kw-collector-tick", COLLECT_SCHEDULE, None),
@@ -511,6 +525,10 @@ class KwCampusStack(cdk.Stack):
                                   ("agent-unexpected", "AgentOutcomeUnexpected")):
             alarm(f"bridge-{name}", cw.Metric(namespace="KwCampus", metric_name=metric_name, statistic="Sum",
                                              period=cdk.Duration.minutes(15)), threshold=5)
+        # Devices whose breaker is open (two agent timeouts in a row): requests answered at once instead of
+        # waiting. A few are normal (a PC asleep with its socket up); many mean PCs or KLAS stopped answering.
+        alarm("bridge-agent-breaker", cw.Metric(namespace="KwCampus", metric_name="AgentOutcomeBreaker",
+                                                statistic="Sum", period=cdk.Duration.minutes(15)), threshold=10)
         # Requests the bridge app cut at its own deadline (BridgeDeadline, bridge/requestlog.py REQUEST_DEADLINE_S):
         # a stuck tool or a slow DynamoDB, before the 30 s Lambda timeout would kill the runtime.
         alarm("bridge-deadline", cw.Metric(namespace="KwCampus", metric_name="BridgeDeadline", statistic="Sum",
@@ -551,12 +569,31 @@ class KwCampusStack(cdk.Stack):
         # a board that answers but parses to nothing: its layout changed, or a block page we don't recognise
         alarm("collector-parse-empty", cw.Metric(namespace="KwCampus", metric_name="ParseEmpty",
                                                  statistic="Sum", period=cdk.Duration.hours(3)), threshold=3)
-        # notice pages the model couldn't read (OpenAI errors, broken answers, a board's page layout changed)
+        # notice pages the model couldn't read (model errors, broken answers, a board's page layout changed)
         alarm("collector-extract-failed", cw.Metric(namespace="KwCampus", metric_name="ExtractFail",
                                                     statistic="Sum", period=cdk.Duration.hours(6)), threshold=3)
-        # the OpenAI key is missing, refused or revoked: extraction is stopped until a human fixes it
+        # a model key (Anthropic or OpenAI) is missing, refused or revoked with no working fallback: extraction is stopped until a human fixes it
         alarm("collector-extract-auth", cw.Metric(namespace="KwCampus", metric_name="ExtractAuthFail",
                                                   statistic="Sum", period=cdk.Duration.hours(1)))
+        # a collector failure the handler swallows so the other boards still run (main_error, <board>_error):
+        # Lambda Errors stays 0 for those, so they count here
+        alarm("collector-code-error", cw.Metric(namespace="KwCampus", metric_name="CollectorCodeError",
+                                                statistic="Sum", period=cdk.Duration.hours(1)))
+        # Heartbeat: the main board was asked at least once an hour on weekdays 09-19 KST (Fetched counts every
+        # list request, blocked ones too). CloudWatch can't schedule an alarm, so metric math does it: HOUR() and
+        # DAY() give a value for every hour even when Fetched has none (UTC; KST 09:00-18:59 is UTC 00-09, same
+        # weekday), outside those hours the series is 1, inside it is Fetched (0 when missing: IF's rule for a
+        # missing value). Two such hours in a row → ALARM. It also fires while the kill switch is off on purpose.
+        fetched = cw.Metric(namespace="KwCampus", metric_name="Fetched", statistic="Sum", period=cdk.Duration.hours(1))
+        heartbeat = cw.MathExpression(expression="IF(DAY(m) <= 5 AND HOUR(m) <= 9, m, 1)", using_metrics={"m": fetched},
+                                      period=cdk.Duration.hours(1), label="weekday daytime list requests")
+        cw.Alarm(self, "collector-heartbeat", alarm_name="kw-collector-heartbeat", metric=heartbeat, threshold=1,
+                 evaluation_periods=2, datapoints_to_alarm=2,
+                 comparison_operator=cw.ComparisonOperator.LESS_THAN_THRESHOLD,
+                 treat_missing_data=cw.TreatMissingData.NOT_BREACHING).add_alarm_action(action)
+        # the cafeteria or calendar page answered but parsed to nothing (campus.py: its layout changed)
+        alarm("campus-parse-empty", cw.Metric(namespace="KwCampus", metric_name="CampusParseEmpty",
+                                              statistic="Sum", period=cdk.Duration.hours(1)))
         alarm("discord-dlq", dlq.metric_approximate_number_of_messages_visible(period=five_min))
         # buttons that couldn't change a role (bot role dragged below the subscription roles, token gone)
         alarm("discord-buttons-failed", cw.Metric(namespace="KwCampus", metric_name="InteractionFailed",

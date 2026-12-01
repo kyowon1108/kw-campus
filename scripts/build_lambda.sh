@@ -24,9 +24,12 @@ OUT=build/lambda
 TMP=build/lambda.tmp
 
 # The bundle's kwcampus code comes from `git archive HEAD` below: edits not committed yet would be tested
-# here but not shipped, so refuse to build until src/kwcampus is clean.
-git diff --quiet HEAD -- src/kwcampus && [ -z "$(git ls-files --others --exclude-standard src/kwcampus)" ] \
-  || { echo "error: commit src/kwcampus first: the bundle is built from HEAD" >&2; exit 1; }
+# here but not shipped, so refuse to build until src/kwcampus is clean. The same for what else decides the
+# deploy: the stack (infra/), the Lambda entry script, and the dependencies (pyproject.toml, uv.lock), so the
+# commit written into the bundle (kwcampus/BUILD_SHA, logged on each cold start) is what actually runs.
+git diff --quiet HEAD -- src/kwcampus infra scripts/run_public_mcp.sh pyproject.toml uv.lock \
+  && [ -z "$(git ls-files --others --exclude-standard src/kwcampus infra scripts/run_public_mcp.sh pyproject.toml uv.lock)" ] \
+  || { echo "error: commit src/kwcampus, infra, scripts/run_public_mcp.sh, pyproject.toml and uv.lock first: the bundle is built from HEAD" >&2; exit 1; }
 
 if [ ! -f "$RELEASE/latest.json" ]; then
   echo "error: no kw-mcp release in $RELEASE. Run scripts/release.sh in kw-mcp first." >&2
@@ -89,6 +92,7 @@ uv pip install "$RELEASE/$WHEEL" --no-deps --target "$TMP/lambda" --python-platf
 # Committed files only: no ignored session state, caches or local files in the production bundle.
 git archive --format=tar HEAD src/kwcampus | tar -x -C "$TMP" && mv "$TMP/src/kwcampus" "$TMP/lambda/" && rmdir "$TMP/src"
 cp scripts/run_public_mcp.sh "$TMP/lambda/run.sh" && chmod +x "$TMP/lambda/run.sh"
+git rev-parse HEAD > "$TMP/lambda/kwcampus/BUILD_SHA"  # bridge/requestlog.py logs it on each cold start
 # The bridge serves the release from /dist: /start links the extension, and agents already installed
 # update from latest.json and the wheel and pins it names.
 STATIC="$TMP/lambda/kwcampus/bridge/static"
@@ -103,7 +107,8 @@ find "$TMP/lambda" -name '__pycache__' -prune -exec rm -rf {} +
 # anthropic: the collector's notice extraction (kwcampus/extract.py) imports it; pypdf and olefile (kw-mcp's
 # dependencies, in the export above) read the attachments of notices in the page runs
 for f in run.sh kwcampus/__init__.py kw_mcp/__init__.py anthropic/__init__.py pypdf/__init__.py olefile/__init__.py \
-         kwcampus/opsalarm.py kwcampus/embeds.py kwcampus/bridge/requestlog.py kwcampus/bridge/static/latest.json; do
+         kwcampus/opsalarm.py kwcampus/embeds.py kwcampus/bridge/requestlog.py kwcampus/bridge/static/latest.json \
+         kwcampus/BUILD_SHA; do
   [ -e "$TMP/lambda/$f" ] || { echo "error: the bundle lacks $f" >&2; exit 1; }
 done
 

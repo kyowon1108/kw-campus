@@ -15,8 +15,11 @@ notices, seed rows (never announced) and the FAQ are skipped here already. While
 
 The same loop finds notices whose last 신청마감 passed in the last CLOSE_LOOKBACK_DAYS days and puts a "close"
 job on the queue for each: the sender turns the message's embed grey with "마감됨", quietly. A run that
-failed (the schedule does not retry) is made up by the next one; the jobs repeat on every run in the
+failed (after its retries: one by the schedule, one by Lambda) is made up by the next one; the jobs repeat on every run in the
 window, and the sender closes each deadline once (closed_at), so the repeats cost a record read and no PATCH.
+
+Neither job is made from facts the embed wouldn't show (extract.sure: confidence under extract.MIN_CONFIDENCE,
+or a 신청마감 two reads dated differently); the sender checks again. Those are counted (RemindSkippedUnsure).
 """
 
 from __future__ import annotations
@@ -30,7 +33,7 @@ from boto3.dynamodb.conditions import Attr, Key
 from kwcampus import params
 from kwcampus.config import KST, NOTIFY_ENABLED_PARAM, PUBLIC_TABLE
 from kwcampus.dispatcher import send_jobs
-from kwcampus.extract import next_application, parse_at
+from kwcampus.extract import next_application, parse_at, sure
 from kwcampus.obs import log, metrics
 from kwcampus.public_data import SOURCES
 from kwcampus.routing import channel_for
@@ -63,22 +66,28 @@ def just_closed(extracted: object, today: date) -> dict | None:
 
 def jobs_for(items: list[dict], today: date, now_ts: float | None = None) -> list[dict]:
     now_ts = time.time() if now_ts is None else now_ts
-    gap, jobs = gap_to_next_run(today), []
+    gap, jobs, unsure = gap_to_next_run(today), [], 0
     for item in items:
         if item.get("removed") or item.get("seed") or (item.get("ttl") and int(item["ttl"]) <= now_ts):
             continue
         channel = channel_for(str(item.get("category_id") or ""))
         if channel is None:
             continue
-        key = {"PK": item["PK"], "SK": item["SK"]}
-        deadline = next_application(item.get("extracted"), today)
+        key, facts = {"PK": item["PK"], "SK": item["SK"]}, item.get("extracted")
+        job = None
+        deadline = next_application(facts, today)
         if deadline is None:
-            if closed := just_closed(item.get("extracted"), today):
-                jobs.append({"action": "close", "key": key, "channel": channel, "at": closed["at"]})
-            continue
-        levels = due_levels((parse_at(deadline["at"])[0] - today).days, gap)
-        if levels:
-            jobs.append({"action": "remind", "key": key, "channel": channel, "levels": levels, "at": deadline["at"]})
+            if closed := just_closed(facts, today):
+                job = {"action": "close", "key": key, "channel": channel, "at": closed["at"]}
+        elif levels := due_levels((parse_at(deadline["at"])[0] - today).days, gap):
+            job = {"action": "remind", "key": key, "channel": channel, "levels": levels, "at": deadline["at"]}
+        if job and not sure(facts, "신청마감"):
+            unsure += 1  # the embed doesn't show these facts: no reminder, no 마감됨 from them
+        elif job:
+            jobs.append(job)
+    if unsure:
+        log("remind_unsure", skipped=unsure)
+        metrics(RemindSkippedUnsure=unsure)
     return jobs
 
 

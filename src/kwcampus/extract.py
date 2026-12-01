@@ -57,8 +57,16 @@ name, a phone number, an address the model made up) is dropped, and any link mus
 that was sent. The contact office keeps its 02-940-xxxx number only when the page itself prints one
 on the office's line.
 
-Guards: /kw/collector/extract-daily-cap model calls a KST day (default 40), one model call per
-server and run, no retries within a run (a 429, 5xx or timeout leaves the page for a later run).
+Grounding: a deadline's month and day must appear in the text that was sent (11.18, 11/18, 11월 18일,
+2026-11-18, 11. 18., or a range's end, 11.3.~18.), and so must the numbers of `amount`; otherwise it is dropped,
+unless the model was shown images: then it stays, marked `from_image` (the deadline) or `amount_from_image`, with the
+model's confidence (a poster-only notice keeps its facts). A 신청마감 whose own text or the lines around its date name no 신청·접수·지원·모집·제출·등록·응모
+becomes 기타 (a 참석 여부 회신, a 설문, a 납부). Metrics: DeadlineUngrounded, DeadlineKindDowngraded, FactsConflict.
+
+Guards: /kw/collector/extract-daily-cap model calls a KST day (default 80), one model call per
+server and run, no retries within a run (a 429, 5xx or timeout leaves the page for a later run). Rows are
+read oldest first; once fewer than NEAR_CAP calls are left today, first reads go before retries, newest first,
+so new notices aren't the ones left waiting.
 Metrics: ExtractOk, ExtractFail, ExtractRefused, ExtractSkippedCap, ExtractAuthFail, BodyFetched,
 ExtractAssetsSkipped (images and files left unread: no spare, no time, or a failed read).
 Run on the owner's machine (the backfill, a manual page run), every Claude call is also written to the
@@ -133,6 +141,8 @@ DEFAULT_CAP = 80  # ~60 new or edited notices a weekday since page reads got the
 # new and edited notices. SSM SWEEP_RESERVE_PARAM overrides it; no parameter is needed.
 SWEEP_RESERVE_PARAM = "/kw/collector/extract-sweep-reserve"
 DEFAULT_SWEEP_RESERVE = 15
+# This few model calls left today: the page runs take first reads before retries, newest first (queue_rows).
+NEAR_CAP = DEFAULT_SWEEP_RESERVE
 EFFORT = "low"
 MAX_TOKENS = 16000  # Anthropic bills the tokens produced, not the cap; a low cap only truncates
 MAX_OUTPUT_TOKENS = 800  # OpenAI: reasoning tokens come out of this before the answer
@@ -148,7 +158,11 @@ MAX_TRIES = 3  # a page's own failures (404, a redirect, a bad answer) before it
 MODEL_S = 2 * TIMEOUT_S + 5
 NEEDED_S = WORST_CASE_S + MODEL_S
 KINDS = ("신청마감", "서류마감", "행사", "기타")
+DEADLINE_KINDS = ("신청마감", "서류마감")  # what a reader may call a 마감
 HINTS = ("장학", "학사", "취업", "국제", "대외활동", "행사", "기타")
+# Facts below this are not shown in Discord, reminded of, closed on or served to readers (embeds, reminders,
+# discord, public_data).
+MIN_CONFIDENCE = 0.7
 # Deadlines this far around the notice's own dates are believable; others are misreadings.
 BEFORE_NOTICE = timedelta(days=31)
 AFTER_NOTICE = timedelta(days=366)
@@ -380,6 +394,7 @@ INSTRUCTIONS = """\
   자정 마감(24:00, 23:59까지 아님)은 T24:00으로 쓴다. 기간(11.3.~11.18.)이면 끝나는 날을 마감으로 쓴다.
 - deadlines.kind: 신청·접수·지원·모집 기간의 끝은 신청마감, 서류 제출만 따로 마감되면 서류마감,
   설명회·특강·시험·행사·면접 날짜는 행사, 그 밖은 기타. 같은 날짜를 두 번 쓰지 않는다.
+  참석 여부 회신, 설문 응답, 등록금·회비 납부, 수업 기간, 결과 발표 날짜는 학생이 신청하는 마감이 아니다: 기타(발표·수업은 행사).
 - 문자열은 짧게(40자 안팎), eligibility는 3개 이내.
 - how_to_apply: KLAS 메뉴 경로, 이메일 제출, 방문 제출, 신청 링크 중 본문에 있는 것.
 - contact_office: 문의 부서 이름만(전화번호·사람 이름 없이).
@@ -697,17 +712,64 @@ def _office(raw: object, original: str) -> str:
     return office
 
 
+_APPLY = re.compile(r"신청|접수|지원(?!금)|모집|제출|등록(?!금)|응모")  # 지원금, 등록금 are no application
+_NUMBER = re.compile(r"\d[\d,]*")
+_RANGE_DASH = "~\\-–～〜"
+
+
+def _date_spots(day: date, text: str) -> list[re.Match]:
+    """Where `text` gives this month and day: 11.18, 11/18, 11-18 (2026-11-18), 11월 18일, 11. 18., or the end
+    of a range that names the month once (11.3.~18., 11월 3일(월)~18일, 11. 3.(월) 10:00 ~ 18.(화) 17:00)."""
+    m, d = day.month, day.day
+    single = rf"(?<!\d)0?{m}\s*(?:[./\-]|월)\s*0?{d}(?!\d)"
+    range_end = (rf"(?<!\d)0?{m}\s*(?:[./]|월)\s*\d{{1,2}}\s*[.일]?\s*(?:\([^)]{{0,4}}\))?(?:\s*\d{{1,2}}:\d{{2}})?\s*[{_RANGE_DASH}]\s*"
+                 rf"0?{d}(?!\d)")
+    return list(re.finditer(f"{single}|{range_end}", text))
+
+
+def _near(text: str, spots: list[re.Match]) -> str:
+    """The words around each spot: its line and the line before (a table's header row), within limits."""
+    parts = []
+    for spot in spots:
+        line = text.rfind("\n", 0, spot.start())
+        before = text.rfind("\n", 0, max(line, 0))
+        end = text.find("\n", spot.end())
+        parts.append(text[max(before + 1, spot.start() - 80): min(len(text) if end < 0 else end, spot.end() + 40)])
+    return "\n".join(parts)
+
+
+def _amount_grounded(amount: str, text: str) -> bool:
+    """Every number of two digits or more in `amount` (1,000,000 as 1000000) is in the text; "1인" alone needs none."""
+    flat = re.sub(r"(?<=\d),(?=\d)", "", text)
+    numbers = [n for n in (x.replace(",", "") for x in _NUMBER.findall(amount)) if len(n) >= 2]
+    return all(re.search(rf"(?<!\d){n}(?!\d)", flat) for n in numbers)
+
+
 def validate(raw: dict, item: dict, sent: str, original: str, sources: tuple[str, ...] = ("body",)) -> tuple[dict, int]:
     """(the facts to store, how many fields or deadlines were dropped). `sent` is the text the model
-    saw, `original` the page's own text (only for the office number), `sources` what it was shown."""
+    saw, `original` the page's own text (only for the office number), `sources` what it was shown.
+    A date or amount the text sent (the title included) doesn't give is dropped, or, on a read shown images, kept
+    and marked `from_image` (that deadline) or `amount_from_image`, the model's confidence left as it is; a 신청마감
+    with no application word near it becomes 기타."""
     first, last = _notice_dates(item)
-    dropped = 0
+    grounds = f"{redact_text(str(item.get('title') or ''))}\n{sent}"
+    images = "images" in sources
+    dropped = ungrounded = downgraded = 0
     deadlines, seen = [], set()
     for entry in raw.get("deadlines") if isinstance(raw.get("deadlines"), list) else []:
         d = _deadline(entry, first, last, sent)
         if d is None:
             dropped += 1
-        elif (d["kind"], d["at"]) not in seen:
+            continue
+        spots = _date_spots(parse_at(d["at"])[0], grounds)
+        if not spots:
+            if not images:
+                dropped, ungrounded = dropped + 1, ungrounded + 1
+                continue
+            d = {**d, "from_image": True}  # only the poster can back it
+        if d["kind"] == "신청마감" and not _APPLY.search(f"{d['text']}\n{_near(grounds, spots)}"):
+            d, downgraded = {**d, "kind": "기타"}, downgraded + 1  # a 회신, a 설문, a 납부: nothing to apply for
+        if (d["kind"], d["at"]) not in seen:
             seen.add((d["kind"], d["at"]))
             deadlines.append(d)
     facts: dict[str, object] = {"deadlines": sorted(deadlines, key=lambda d: d["at"])[:MAX_DEADLINES]}
@@ -715,6 +777,11 @@ def validate(raw: dict, item: dict, sent: str, original: str, sources: tuple[str
         text = _clean(raw.get(field), SUMMARY_CHARS - 1 if field == "summary" else LIMITS[field])
         if text and (_personal(text) or _foreign_link(text, sent)):
             text, dropped = "", dropped + 1
+        if field == "amount" and text and not _amount_grounded(text, grounds):
+            if images:
+                facts["amount_from_image"] = True
+            else:
+                text, dropped = "", dropped + 1
         facts[field] = text
     rules = []
     for entry in raw.get("eligibility") if isinstance(raw.get("eligibility"), list) else []:
@@ -734,6 +801,8 @@ def validate(raw: dict, item: dict, sent: str, original: str, sources: tuple[str
         confidence = 0.0
     facts["confidence"] = Decimal(str(round(confidence, 2)))
     facts["sources_used"] = [s for s in SOURCES if s in sources]
+    if ungrounded or downgraded:
+        metrics(DeadlineUngrounded=ungrounded, DeadlineKindDowngraded=downgraded)
     return facts, dropped
 
 
@@ -759,6 +828,27 @@ def deadline_of(extracted: object, today: date) -> dict | None:
     dated = [d for d in extracted.get("deadlines") or [] if parse_at(d.get("at"))]
     ahead = [d for d in dated if parse_at(d["at"])[0] >= today]
     return min(ahead or dated, key=lambda d: str(d["at"]), default=None)
+
+
+def sure(extracted: object, kind: str | None = None) -> bool:
+    """Facts sure enough to show or act on: confidence at least MIN_CONFIDENCE and, when `kind` is given, that
+    kind not dated differently by two reads (`conflict`, merge_facts)."""
+    if not isinstance(extracted, dict):
+        return False
+    try:
+        enough = float(extracted.get("confidence") or 0) >= MIN_CONFIDENCE
+    except (TypeError, ValueError):
+        return False
+    return enough and (kind is None or kind not in (extracted.get("conflict") or []))
+
+
+def agreed(extracted: dict) -> dict:
+    """The facts without the deadlines of a kind two reads dated differently (`conflict`, merge_facts): those are
+    neither shown nor reminded of; the other kinds, and the rest of the facts, still are."""
+    bad = set(extracted.get("conflict") or [])
+    if not bad:
+        return extracted
+    return {**extracted, "deadlines": [d for d in extracted.get("deadlines") or [] if d.get("kind") not in bad]}
 
 
 _PHONE_TAIL = re.compile(r" \(02-940-\d{4}\)$")
@@ -789,8 +879,9 @@ def read_gaps(item: dict, now: float | None = None) -> dict | None:
 
 def public_facts(item: dict) -> dict:
     """`extracted` as readers get it: plain JSON, masked once more on the way out (the office's own
-    02-940 number aside), with when it was read."""
-    raw = item.get("extracted") or {}
+    02-940 number aside), with when it was read. Deadlines of a kind two reads dated differently are left out
+    (agreed); a date or amount only a poster gave carries "from_image": true."""
+    raw = agreed(item.get("extracted") or {})
 
     def masked(value: object) -> str:
         return redact_body(str(value or ""))
@@ -800,12 +891,14 @@ def public_facts(item: dict) -> dict:
     office = masked(office[: phone.start()] if phone else office) + (phone.group(0) if phone else "")
     read_at = item.get("extracted_at")
     return {
-        "deadlines": [{"kind": str(d.get("kind")), "at": str(d.get("at")), "text": masked(d.get("text"))}
+        "deadlines": [{"kind": str(d.get("kind")), "at": str(d.get("at")), "text": masked(d.get("text")),
+                       **({"from_image": True} if d.get("from_image") else {})}
                       for d in raw.get("deadlines") or []],
         "target": masked(raw.get("target")),
         "eligibility": [masked(e) for e in raw.get("eligibility") or []],
         "how_to_apply": masked(raw.get("how_to_apply")),
         "amount": masked(raw.get("amount")),
+        **({"amount_from_image": True} if raw.get("amount") and raw.get("amount_from_image") else {}),
         "contact_office": office,
         "category_hint": str(raw.get("category_hint") or ""),
         "summary": masked(raw.get("summary")),
@@ -828,10 +921,18 @@ def queue_items(table) -> list[dict]:
         kwargs["ExclusiveStartKey"] = page["LastEvaluatedKey"]
 
 
-def queue_rows(table, now: datetime, items: list[dict] | None = None) -> list[dict]:
-    """The rows due now, oldest first."""
+def first_read(row: dict) -> bool:
+    """A queue row never tried yet: no read attempt, no failure."""
+    return not int(row.get("reads", 0)) and not int(row.get("tries", 0))
+
+
+def queue_rows(table, now: datetime, items: list[dict] | None = None, fresh_first: bool = False) -> list[dict]:
+    """The rows due now, oldest first; fresh_first (today's model calls nearly used up): first reads before
+    retries, the newest first, so the last calls go to new notices rather than to old rows."""
     rows = queue_items(table) if items is None else items
     live = [r for r in rows if int(r.get("ttl", 0)) > now.timestamp() and int(r.get("not_before", 0)) <= now.timestamp()]
+    if fresh_first:
+        return sorted(live, key=lambda r: (not first_read(r), -int(r.get("queued_at", 0)), str(r["SK"])))
     return sorted(live, key=lambda r: (int(r.get("queued_at", 0)), str(r["SK"])))
 
 
@@ -990,22 +1091,47 @@ def sent_fingerprint(digest: str, keys) -> str:
     return hashlib.sha256("\n".join([digest, *sorted(keys)]).encode()).hexdigest()[:16]
 
 
+def _days_of(facts: dict, kind: str) -> set[str]:
+    return {str(d["at"])[:10] for d in facts.get("deadlines") or [] if d.get("kind") == kind}
+
+
 def merge_facts(old: dict, new: dict) -> dict:
-    """Facts of two reads of one text: nothing the fuller one found is lost. Deadlines and conditions are
-    joined; a field the earlier read filled keeps its value; what the model was shown is the union."""
+    """Facts of two reads of one text: nothing either found is lost. The read shown more (images, files besides
+    the text) leads: its fields and confidence win, the other's fill the gaps (on a tie the earlier read's fields,
+    the higher confidence). Deadlines and conditions are joined; what the model was shown is the union. When both
+    reads date a 마감 kind (DEADLINE_KINDS) and neither's days hold the other's, that kind goes into `conflict`:
+    both dates stay and the confidence is left as it is; agreed() and sure(facts, kind) leave out only that kind,
+    so nothing shows or reminds of it while the other facts still do. A deadline or amount is `from_image` only
+    if the read it comes from says so (a deadline both reads give is from the text when either found it there)."""
+    shown_old, shown_new = len(old.get("sources_used") or []), len(new.get("sources_used") or [])
+    lead, other = (new, old) if shown_new > shown_old else (old, new)
     deadlines: dict[tuple[str, str], dict] = {}
-    for d in [*(old.get("deadlines") or []), *(new.get("deadlines") or [])]:
+    for d in [*(lead.get("deadlines") or []), *(other.get("deadlines") or [])]:
         key = (str(d["kind"]), str(d["at"])[:10])  # one deadline of a kind a day: "11-18" and "11-18T24:00" are one
-        if key not in deadlines or ("T" in str(d["at"]) and "T" not in str(deadlines[key]["at"])):
+        seen = deadlines.get(key)
+        if seen is None or ("T" in str(d["at"]) and "T" not in str(seen["at"])):
             deadlines[key] = d  # the one with a time is the more precise
+        if seen is not None and not (seen.get("from_image") and d.get("from_image")):
+            deadlines[key] = {k: v for k, v in deadlines[key].items() if k != "from_image"}  # the text gives it
     out = {"deadlines": sorted(deadlines.values(), key=lambda d: d["at"])[:MAX_DEADLINES]}
     for field in ("target", "how_to_apply", "amount", "contact_office", "summary"):
-        out[field] = old.get(field) or new.get(field) or ""
-    out["eligibility"] = list(dict.fromkeys([*(old.get("eligibility") or []), *(new.get("eligibility") or [])]))[
+        out[field] = lead.get(field) or other.get(field) or ""
+    if out["amount"] and (lead if lead.get("amount") else other).get("amount_from_image"):
+        out["amount_from_image"] = True
+    out["eligibility"] = list(dict.fromkeys([*(lead.get("eligibility") or []), *(other.get("eligibility") or [])]))[
         :MAX_ELIGIBILITY]
-    out["category_hint"] = old.get("category_hint") if old.get("category_hint") not in (None, "", "기타") else \
-        new.get("category_hint") or "기타"
-    out["confidence"] = max(Decimal(str(old.get("confidence") or 0)), Decimal(str(new.get("confidence") or 0)))
+    out["category_hint"] = lead.get("category_hint") if lead.get("category_hint") not in (None, "", "기타") else \
+        other.get("category_hint") or "기타"
+    scores = [Decimal(str(f.get("confidence") or 0)) for f in (lead, other)]
+    confidence = scores[0] if shown_new != shown_old else max(scores)
+    before = {*(old.get("conflict") or []), *(new.get("conflict") or [])}
+    conflict = before | {kind for kind in DEADLINE_KINDS if (a := _days_of(old, kind)) and (b := _days_of(new, kind))
+                         and not (a <= b or b <= a)}
+    if conflict:
+        out["conflict"] = [k for k in DEADLINE_KINDS if k in conflict]
+        if conflict - before:
+            metrics(FactsConflict=1)
+    out["confidence"] = confidence
     used = {*(old.get("sources_used") or []), *(new.get("sources_used") or [])}
     out["sources_used"] = [s for s in SOURCES if s in used]
     return out
@@ -1354,6 +1480,8 @@ def collect(now: datetime, table, fetch=fetch_list_page, clock: Callable[[], dat
     if not rows:
         return {"status": "idle"}
     cap, today = daily_cap() if cap is None else cap, now.astimezone(KST).date().isoformat()
+    if cap - used_today(table, today) <= NEAR_CAP:  # the last calls of the day: new notices first
+        rows = queue_rows(table, now, rows, fresh_first=True)
     asks = {"anthropic": lambda item, body, images: ask_anthropic(item, body, anthropic_client, images),
             "openai": lambda item, body, images: ask_openai(item, body, openai_send, images)}
     counts: Counter[str] = Counter()

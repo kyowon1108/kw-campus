@@ -19,7 +19,14 @@ import re
 from datetime import UTC, date, datetime, timedelta
 
 from kwcampus.config import KST
-from kwcampus.extract import deadline_of, next_application, parse_at
+from kwcampus.extract import (
+    MIN_CONFIDENCE,
+    agreed,
+    deadline_of,
+    next_application,
+    parse_at,
+    sure,
+)
 from kwcampus.notice_assets import thumbnail_ok
 from kwcampus.routing import (
     CATEGORY_LABEL,
@@ -49,7 +56,7 @@ CLOSED_COLOR = 0x9CA3AF  # grey: the application deadline has passed
 SOURCE_LABEL = "광운대 공지"
 # A message is filled in with the facts read after it went out (changed ["extracted"]) only this long.
 FILL_WINDOW = timedelta(days=14)
-SUMMARY_MIN_CONFIDENCE = 0.7
+SUMMARY_MIN_CONFIDENCE = MIN_CONFIDENCE  # the floor reminders, the 마감됨 close and readers share
 SAFE_TITLE = "새 글이 올라왔어요. 제목은 링크를 눌러 확인해 주세요."
 _WEEKDAYS = "월화수목금토일"
 _MARKDOWN = re.compile(r"([\\*_~`|>\[\]()#])")
@@ -74,25 +81,28 @@ def when_label(at: str) -> str:
     return when
 
 
+# Kinds a student must act by: the only ones the embed calls 마감 (a 행사 or 기타 date is an 일정).
+DEADLINE_KINDS = frozenset({"신청마감", "서류마감"})
+
+
 def shown_facts(item: dict, today: date) -> dict | None:
-    """What a message shows of the notice's extracted facts: {"target", "how", "deadline"} (deadline: the
-    `at` of the 신청마감, else any deadline, still ahead), with empty parts left empty. None without facts,
-    when the model was unsure, for a title that may name someone, or when nothing is left to show."""
+    """What a message shows of the notice's extracted facts: {"target", "how", "deadline", "kind"} (deadline: the
+    `at` of the 신청마감, else any deadline, still ahead; kind: its kind, so only a 신청마감 or 서류마감 is
+    labelled 마감 and anything else 일정), with empty parts left empty. None without facts,
+    when the model was unsure (extract.sure), for a title that may name someone, or when nothing is left to
+    show. A deadline kind two reads dated differently (`conflict`) is never shown."""
     facts = item.get("extracted")
-    if not isinstance(facts, dict) or risky(item):
+    if not isinstance(facts, dict) or risky(item) or not sure(facts):
         return None
-    try:
-        if float(facts.get("confidence") or 0) < SUMMARY_MIN_CONFIDENCE:
-            return None
-    except (TypeError, ValueError):
-        return None
+    facts = agreed(facts)
     deadline = next_application(facts, today) or deadline_of(facts, today)
     if deadline and parse_at(deadline["at"])[0] < today:
         deadline = None
     target, how = (" ".join(str(facts.get(k) or "").split()) for k in ("target", "how_to_apply"))
     if not (target or how or deadline):
         return None
-    return {"target": target, "how": how, "deadline": str(deadline["at"]) if deadline else ""}
+    return {"target": target, "how": how, "deadline": str(deadline["at"]) if deadline else "",
+            "kind": str(deadline.get("kind") or "") if deadline else ""}
 
 
 def _cut(text: str, limit: int) -> str:
@@ -131,7 +141,7 @@ def embed(item: dict, now: datetime, edited_on: str | None = None, closed: bool 
     if updated and posted and updated != posted and not hidden:
         fields.append(("수정일", updated))
     if facts and facts["deadline"]:
-        fields.append(("마감", when_label(facts["deadline"])))
+        fields.append(("마감" if facts["kind"] in DEADLINE_KINDS else "일정", when_label(facts["deadline"])))
     footer = f"{label} · {SOURCE_LABEL}"
     if edited_on:
         footer += f" · 수정됨 {_day_label(edited_on)}"

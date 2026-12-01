@@ -261,14 +261,50 @@ def test_build_lambda_refuses_uncommitted_or_untracked_kwcampus_files(tmp_path):
 
     (repo / "src" / "kwcampus" / "a.py").write_text("A = 2\n")  # modified, unstaged
     done = guard()
-    assert done.returncode == 1 and "commit src/kwcampus first" in done.stderr and "built" not in done.stdout
+    assert done.returncode == 1 and "commit src/kwcampus" in done.stderr and "built" not in done.stdout
     _git(repo, "add", "src/kwcampus/a.py")  # staged but not committed
     assert guard().returncode == 1
     _git(repo, "checkout", "HEAD", "--", "src/kwcampus/a.py")
 
     (repo / "src" / "kwcampus" / "new.py").write_text("N = 1\n")  # untracked
     done = guard()
-    assert done.returncode == 1 and "commit src/kwcampus first" in done.stderr
+    assert done.returncode == 1 and "commit src/kwcampus" in done.stderr
+    (repo / "src" / "kwcampus" / "new.py").unlink()
+    assert guard().stdout.strip() == "built"
+
+
+def test_build_lambda_also_refuses_uncommitted_infra_entry_script_and_dependencies(tmp_path):
+    """The stack, run.sh and the pinned dependencies decide the deploy too: the commit in BUILD_SHA must be it."""
+    repo = tmp_path / "repo"
+    for path in ("src/kwcampus/a.py", "infra/kw_campus_stack.py", "scripts/run_public_mcp.sh", "pyproject.toml",
+                 "uv.lock", "scripts/other.sh"):
+        (repo / path).parent.mkdir(parents=True, exist_ok=True)
+        (repo / path).write_text("x\n")
+    _git(repo, "init", "-q")
+    _git(repo, "add", ".")
+    _git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init")
+
+    def guard() -> subprocess.CompletedProcess:
+        return subprocess.run(["bash", "-c", f"set -euo pipefail\n{_clean_guard()}\necho built"], cwd=repo,
+                              capture_output=True, text=True, timeout=30, check=False)
+
+    (repo / "scripts" / "other.sh").write_text("y\n")  # not part of the deploy
+    assert guard().stdout.strip() == "built"
+    for path in ("infra/kw_campus_stack.py", "scripts/run_public_mcp.sh", "pyproject.toml", "uv.lock"):
+        (repo / path).write_text("changed\n")
+        done = guard()
+        assert done.returncode == 1 and "built" not in done.stdout and "infra" in done.stderr, path
+        _git(repo, "checkout", "HEAD", "--", path)
+    (repo / "infra" / "new_construct.py").write_text("N = 1\n")  # untracked
+    assert guard().returncode == 1
+
+
+def test_build_lambda_writes_the_commit_into_the_bundle_and_checks_it():
+    script = BUILD_LAMBDA.read_text()
+    assert 'git rev-parse HEAD > "$TMP/lambda/kwcampus/BUILD_SHA"' in script
+    assert script.index("git rev-parse HEAD >") > script.index("git archive --format=tar HEAD src/kwcampus")
+    check_list = script[script.index("for f in run.sh"):script.index('the bundle lacks $f')]
+    assert "kwcampus/BUILD_SHA" in check_list
 
 
 def test_build_lambda_checks_the_tree_before_any_build_work_and_the_new_modules_after():

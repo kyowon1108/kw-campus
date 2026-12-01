@@ -443,3 +443,22 @@ def test_an_unread_page_queue_is_still_worth_a_look():
     text, fine = opsdigest.compose("어제", b, dict.fromkeys(opsdigest.EXTRACT_METRICS, 0), {"waiting": 0, "dead": 0},
                                    {"period": 0, "total": 0}, {}, None)
     assert not fine and f"- 읽기 상태: {opsdigest.UNREAD}" in text
+
+
+def test_reminder_quality_is_an_info_line_only_when_there_is_something():
+    from kwcampus import opsdigest
+
+    b = {"off": [], "paused": [], "stale": 0, "new": 4}
+    quiet = dict.fromkeys(opsdigest.EXTRACT_METRICS, 0)
+    text, fine = opsdigest.compose("어제", b, quiet, {"waiting": 0, "dead": 0}, {"period": 0, "total": 1}, {})
+    assert fine and "알림 품질" not in text
+    counts = {**quiet, "RemindSkippedUnsure": 2, "DeadlineKindDowngraded": 3, "FactsConflict": 1}
+    text, fine = opsdigest.compose("어제", b, counts, {"waiting": 0, "dead": 0}, {"period": 0, "total": 1}, {})
+    assert fine  # the safe side of a check: never a ⚠️ on its own
+    assert text.splitlines()[-1] == ("알림 품질: 확신 부족으로 알림·마감됨 건너뜀 2 · 신청마감→기타 3 · "
+                                     "본문에 없어 버린 날짜 0 · 날짜 엇갈림 1")
+    text, fine = opsdigest.compose("어제", b, {**counts, "ExtractFail": 1}, {"waiting": 0, "dead": 0},
+                                   {"period": 0, "total": 1}, {})
+    assert not fine and "- 알림 품질: 확신 부족으로 알림·마감됨 건너뜀 2" in text
+    assert {"RemindSkippedUnsure", "DeadlineKindDowngraded", "DeadlineUngrounded", "FactsConflict"} <= set(
+        opsdigest.EXTRACT_METRICS)

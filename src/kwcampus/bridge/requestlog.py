@@ -2,7 +2,8 @@
 
 Every HTTP request logs one "http" line: method, path class (/c/<token>/ as /c/*/, no query string), for POST
 /mcp the JSON-RPC method and the tool name, status, ms and whether it was this instance's first request
-(cold). Never the body's arguments or ids, headers, user or IP. Lambda Web Adapter's readiness check (GET
+(cold); the first one is preceded by a "cold_start" line with the commit the bundle was built from (BUILD_SHA,
+written by scripts/build_lambda.sh). Never the body's arguments or ids, headers, user or IP. Lambda Web Adapter's readiness check (GET
 HEALTH_PATH) is no request: it passes straight through, logs nothing and leaves the first real request cold.
 
 A request still running at REQUEST_DEADLINE_S is cancelled (anyio cancel scope: every await in it raises),
@@ -26,6 +27,7 @@ import sysconfig
 import threading
 import time
 from collections.abc import Callable
+from pathlib import Path
 
 import anyio
 from starlette.responses import JSONResponse
@@ -39,6 +41,15 @@ MAX_RPC_PEEK = 64 * 1024  # bigger /mcp bodies are passed on unread (rpc "?")
 _RPC_NAME = re.compile(r"[A-Za-z0-9_./-]{1,64}")
 _TIMEOUT_MESSAGE = "서버 응답이 늦어 중단했어요. 잠시 뒤 다시 시도해 주세요."
 HEALTH_PATH = "/healthz"  # Lambda Web Adapter's readiness check: passed straight through, never logged
+_BUILD_FILE = Path(__file__).resolve().parents[1] / "BUILD_SHA"  # kwcampus/BUILD_SHA in the Lambda bundle
+
+
+def build_sha() -> str:
+    """The commit this bundle was built from, or "dev" outside one (tests, a local run)."""
+    try:
+        return _BUILD_FILE.read_text(encoding="ascii").strip()[:40] or "dev"
+    except (OSError, UnicodeDecodeError):
+        return "dev"
 
 
 class _RequestState:
@@ -176,6 +187,8 @@ def wrap(route):
             await route(scope, receive, send)
             return
         started, cold, _served = time.monotonic(), not _served, True
+        if cold:  # which release this instance runs, once per instance
+            log("cold_start", build=build_sha())
         fields: dict[str, object] = {"m": scope["method"], "p": _path_class(scope["path"])}
         is_mcp = scope["path"].rstrip("/") == "/mcp"
         status, rpc_id, first_slow = None, None, _once()

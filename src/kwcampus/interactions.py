@@ -24,6 +24,7 @@ only the admin who ran them sees it. Restricting them to #운영 would need one 
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
 import time
@@ -262,8 +263,9 @@ def _option(data: dict, name: str) -> str:
 
 
 def _admin(data: dict, admin: str) -> tuple[dict, str]:
-    """/초대회수 and /초대현황, for an admin already checked. A withdrawal is logged with who did it and how
-    many (an audit trail); the member it hit and the invite hashes never go to the logs."""
+    """/초대회수 and /초대현황, for an admin already checked. A withdrawal is logged with how many and a short
+    hash of the admin's Discord id (an audit trail that tells admins apart without their id); the member it hit
+    and the invite hashes never go to the logs."""
     table_name = os.environ.get("KW_BRIDGE_TABLE", "")
     if not table_name:
         log("admin_not_configured")
@@ -286,7 +288,7 @@ def _admin(data: dict, admin: str) -> tuple[dict, str]:
     except BotoCoreError as e:
         log("admin_failed", error=type(e).__name__)
         return _say(SORRY_LATER), "admin_failed"
-    log("invites_revoked", by=admin, withdrawn=withdrawn)
+    log("invites_revoked", by=hashlib.sha256(admin.encode()).hexdigest()[:12], withdrawn=withdrawn)
     if not issued:
         return _say(f"<@{target}> 님은 디스코드에서 받은 초대 코드가 없어요."), "revoke_none"
     if not withdrawn:

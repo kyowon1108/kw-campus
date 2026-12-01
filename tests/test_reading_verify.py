@@ -3,6 +3,7 @@ mid-retry, same-day deadlines, the cap on billed model calls, the read-records m
 backfill's notion of an unchanged text. (From a verifier's reproductions.)"""
 
 from datetime import timedelta
+from decimal import Decimal
 
 import test_extract
 from test_extract import (
@@ -230,3 +231,45 @@ def extract_ttl():
     from kwcampus.config import NOTICE_TTL
 
     return NOTICE_TTL
+
+
+def test_merge_prefers_the_read_shown_more_and_flags_deadlines_the_reads_disagree_on(capsys):
+    body = {"deadlines": [{"kind": "신청마감", "at": "2026-11-18", "text": ""}], "target": "재학생", "how_to_apply": "",
+            "amount": "", "contact_office": "", "summary": "본문만 읽음", "eligibility": [], "category_hint": "기타",
+            "confidence": Decimal("0.9"), "sources_used": ["body"]}
+    poster = {**body, "deadlines": [{"kind": "신청마감", "at": "2026-11-18T18:00:00+09:00", "text": ""},
+                                    {"kind": "행사", "at": "2026-11-25", "text": ""}],
+              "target": "1학년", "summary": "포스터까지 읽음", "category_hint": "장학", "confidence": Decimal("0.8"),
+              "sources_used": ["body", "images"]}
+    for merged in (extract.merge_facts(body, poster), extract.merge_facts(poster, body)):  # either order
+        assert (merged["target"], merged["summary"], merged["category_hint"]) == ("1학년", "포스터까지 읽음", "장학")
+        assert merged["confidence"] == Decimal("0.8") and "conflict" not in merged  # the same day, with a time
+        assert [d["at"] for d in merged["deadlines"]] == ["2026-11-18T18:00:00+09:00", "2026-11-25"]
+    # a second 신청마감 one read adds to the other's (2차): no disagreement
+    more = {**poster, "deadlines": [*body["deadlines"], {"kind": "신청마감", "at": "2026-12-02", "text": ""}]}
+    assert "conflict" not in extract.merge_facts(body, more)
+    capsys.readouterr()
+
+    # the poster says 11/20, the text 11/18: both stay, flagged; only that kind is left out, the rest still shows
+    moved = {**poster, "deadlines": [{"kind": "신청마감", "at": "2026-11-20", "text": ""},
+                                     {"kind": "행사", "at": "2026-11-25", "text": ""}]}
+    merged = extract.merge_facts(body, moved)
+    assert [d["at"] for d in merged["deadlines"]] == ["2026-11-18", "2026-11-20", "2026-11-25"]
+    assert merged["conflict"] == ["신청마감"] and merged["confidence"] == Decimal("0.8")  # not capped
+    assert '"FactsConflict": 1' in capsys.readouterr().out
+    assert extract.sure(merged) and not extract.sure(merged, "신청마감") and extract.sure(merged, "서류마감")
+    assert [d["kind"] for d in extract.agreed(merged)["deadlines"]] == ["행사"]
+    assert [d["kind"] for d in extract.public_facts({"extracted": merged})["deadlines"]] == ["행사"]
+    # a later merge keeps the flag (and doesn't count it again)
+    again = extract.merge_facts(merged, poster)
+    assert again["conflict"] == ["신청마감"] and again["confidence"] == Decimal("0.8")
+    assert "FactsConflict" not in capsys.readouterr().out
+    # a date only the poster gave stays marked through a merge, unless the other read found it in the text
+    seen = {**poster, "deadlines": [{"kind": "신청마감", "at": "2026-11-18", "text": "", "from_image": True},
+                                    {"kind": "서류마감", "at": "2026-11-21", "text": "", "from_image": True}],
+            "amount": "30만원", "amount_from_image": True}
+    for merged in (extract.merge_facts(body, seen), extract.merge_facts(seen, body)):
+        assert [(d["kind"], d.get("from_image", False)) for d in merged["deadlines"]] == [
+            ("신청마감", False), ("서류마감", True)]
+        assert merged["amount"] == "30만원" and merged["amount_from_image"] and merged["confidence"] == Decimal("0.8")
+        assert "image_only" not in merged

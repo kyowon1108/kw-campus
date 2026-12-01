@@ -79,3 +79,20 @@ def test_embeds_stay_within_discords_limits():
     total = (len(embed["title"]) + len(embed["description"]) + len(embed["footer"]["text"])
              + sum(len(f["name"]) + len(f["value"]) for f in embed["fields"]))
     assert total <= 6000
+
+
+def test_only_an_application_deadline_is_called_마감():
+    from datetime import UTC, datetime
+
+    from kwcampus import embeds
+
+    now = datetime(2026, 11, 10, 3, tzinfo=UTC)
+    base = {"title": "취업박람회 안내", "url": "https://www.kw.ac.kr/x", "category_id": "general", "department": "경력개발팀",
+            "posted_date": "2026-11-09", "updated_date": "2026-11-09"}
+    event = {**base, "extracted": {"confidence": 0.9, "target": "재학생",
+                                  "deadlines": [{"kind": "행사", "at": "2026-11-20T13:00:00+09:00"}]}}
+    apply = {**base, "extracted": {"confidence": 0.9, "target": "재학생",
+                                  "deadlines": [{"kind": "신청마감", "at": "2026-11-18T23:59:59+09:00"}]}}
+    names = lambda item: [f["name"] for f in embeds.embed(item, now)["fields"]]
+    assert "일정" in names(event) and "마감" not in names(event)
+    assert "마감" in names(apply) and "일정" not in names(apply)

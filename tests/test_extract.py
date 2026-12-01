@@ -7,6 +7,7 @@ import hashlib
 import importlib.util
 import json
 from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -264,12 +265,16 @@ def test_validate_keeps_only_believable_dates_and_no_personal_data():
     facts, dropped = extract.validate(raw, ITEM, sent, original, ("body", "images"))
     assert facts["deadlines"] == [
         {"kind": "신청마감", "at": "2026-11-18T23:59:59+09:00", "text": "11.18.(수) 24:00까지"},
-        {"kind": "서류마감", "at": "2026-11-19T17:00:00+09:00", "text": ""},  # a name in the text: text dropped
+        # a name in the text: text dropped; 11.19 is on no line of the text sent, only the poster can back it
+        {"kind": "서류마감", "at": "2026-11-19T17:00:00+09:00", "text": "", "from_image": True},
     ]
     assert facts["eligibility"] == ["직전학기 12학점 이상", "a" * 59 + "…"]
     assert facts["how_to_apply"] == "" and facts["amount"] == "1인 100만원"  # a link the page never had
     assert facts["contact_office"] == ""  # a person next to the office
-    assert facts["confidence"] == 1 and facts["category_hint"] == "기타"
+    # 100만원 is not in the text sent either: marked, and the model's confidence stays (a poster-only notice)
+    assert facts["amount_from_image"] and facts["confidence"] == 1 and facts["category_hint"] == "기타"
+    assert "image_only" not in facts
+    assert extract.validate({**ANSWER, "confidence": 3}, ITEM, sent, original)[0]["confidence"] == 1
     assert len(facts["summary"]) == extract.SUMMARY_CHARS - 1 and facts["sources_used"] == ["body", "images"]
     assert dropped >= 5
 
@@ -1035,3 +1040,107 @@ def test_the_privacy_page_names_claude_then_openai_for_the_summaries():
     page = install.privacy_page()
     assert "Anthropic의 Claude API로 만들고" in page and "OpenAI의 API" in page
     assert "본문만 보내고 이미지와 첨부는 보내지 않습니다" in page and f"{politeness.ASSET_GAP_S}초" in page
+
+
+# --- what a deadline is, and where its date comes from -------------------------------------------------------
+
+ALUMNI_ITEM = {"posted_date": "2026-11-20", "updated_date": "2026-11-20", "title": "2026년도 제4차 이사회 개최 안내"}
+ALUMNI_BOARD = ("2026년도 제4차 이사회를 아래와 같이 개최합니다.\n일시: 2026. 12. 10.(목) 18:30\n장소: 동문회관 3층\n"
+                "참석 여부를 12월 4일(금)까지 사무국으로 회신하여 주시기 바랍니다.")
+
+
+def test_a_reply_by_date_is_no_application_deadline(capsys):
+    """총동문회 이사회: "참석 여부 회신 12/4" is not something a student applies by."""
+    raw = {**ANSWER, "deadlines": [{"kind": "신청마감", "at": "2026-12-04", "text": "참석 여부 회신 12/4"},
+                                   {"kind": "행사", "at": "2026-12-10T18:30", "text": "이사회"}], "amount": ""}
+    facts, _ = extract.validate(raw, ALUMNI_ITEM, ALUMNI_BOARD, ALUMNI_BOARD)
+    assert [(d["kind"], d["at"][:10]) for d in facts["deadlines"]] == [("기타", "2026-12-04"), ("행사", "2026-12-10")]
+    assert extract.next_application(facts, date(2026, 12, 1)) is None  # no D-day reminder, no 마감됨
+    assert '"DeadlineKindDowngraded": 1' in capsys.readouterr().out
+    # a 납부 is no application either (등록금 is not 등록); a 접수 on the line above the dates is
+    fee = "등록금 납부 기간: 2026.11.20.(금)까지"
+    paid, _ = extract.validate({**raw, "deadlines": [{"kind": "신청마감", "at": "2026-11-20", "text": ""}]},
+                               ITEM, fee, fee)
+    assert paid["deadlines"][0]["kind"] == "기타"
+    aicon = extract.body_text(AICON_PAGE, extract._PAGES["aicon"].selector)
+    kept, _ = extract.validate({**raw, "deadlines": [{"kind": "신청마감", "at": "2026-11-18T23:59", "text": ""}]},
+                               ITEM, aicon, aicon)
+    assert kept["deadlines"][0]["kind"] == "신청마감"
+    # and the model is told
+    assert all(word in extract.INSTRUCTIONS for word in ("참석 여부 회신", "설문", "납부", "수업 기간", "결과 발표"))
+
+
+def test_a_date_must_be_in_the_text_sent_unless_the_model_saw_images(capsys):
+    day = date(2026, 11, 18)
+    for written in ("11.18", "11/18", "11월 18일", "2026-11-18", "11. 18.", "2026.11.18(수)", "11.3.~18.",
+                    "11. 3.(월) ~ 18.(수)", "11월 3일(월)~18일"):
+        assert extract._date_spots(day, f"기간: {written}까지"), written
+    for other in ("11.180", "111.18", "1.18", "11.1", "2026.11.17", "06.11"):
+        assert not extract._date_spots(day, other), other
+    assert not extract._date_spots(date(2026, 6, 11), "2026.11.18")  # 6.11 inside 2026.11: no
+
+    sent = "신청기간: 11. 3.(월) ~ 18.(수)\n결과 발표: 2026-11-25\n1인 50,000원 지급"
+    raw = {**ANSWER, "deadlines": [{"kind": "신청마감", "at": "2026-11-18", "text": ""},
+                                   {"kind": "행사", "at": "2026-11-25", "text": "결과 발표"},
+                                   {"kind": "서류마감", "at": "2026-11-21", "text": "서류 제출"}],
+           "amount": "1인 50000원", "confidence": 0.9}
+    text_only, dropped = extract.validate(raw, ITEM, sent, sent)
+    assert [d["at"] for d in text_only["deadlines"]] == ["2026-11-18", "2026-11-25"]  # 11/21 is nowhere: dropped
+    assert text_only["amount"] == "1인 50000원" and text_only["confidence"] == Decimal("0.9")
+    assert not any("from_image" in d for d in text_only["deadlines"]) and "amount_from_image" not in text_only
+    assert dropped == 1
+    assert '"DeadlineUngrounded": 1' in capsys.readouterr().out
+    assert extract.validate({**raw, "amount": "100만원"}, ITEM, sent, sent)[0]["amount"] == ""  # a made-up amount
+    # shown a poster: the date may be on it; only that deadline is marked, the confidence stays the model's
+    with_images, _ = extract.validate(raw, ITEM, sent, sent, ("body", "images"))
+    assert [(d["at"], d.get("from_image", False)) for d in with_images["deadlines"]] == [
+        ("2026-11-18", False), ("2026-11-21", True), ("2026-11-25", False)]
+    assert with_images["confidence"] == Decimal("0.9") and "amount_from_image" not in with_images
+    assert extract.sure(with_images)
+    # a poster-only notice (no text of its own): its facts stay sure enough to show and remind of
+    poster_only, _ = extract.validate({**raw, "amount": "1인 30만원"}, ITEM, "", "", ("images",))
+    assert all(d["from_image"] for d in poster_only["deadlines"]) and poster_only["amount_from_image"]
+    assert extract.sure(poster_only, "신청마감") and poster_only["confidence"] == Decimal("0.9")
+    # a date in the title counts: the title was sent too
+    titled = {**ITEM, "title": "11/21 마감 서류 제출 안내"}
+    assert len(extract.validate(raw, titled, sent, sent)[0]["deadlines"]) == 3
+
+
+def test_near_the_daily_cap_new_notices_are_read_before_older_rows_and_retries(aws):
+    ttl = int((NOW + timedelta(days=3)).timestamp())
+    rows = [{"PK": "BODYQ", "SK": "a", "queued_at": 100, "ttl": ttl},
+            {"PK": "BODYQ", "SK": "b", "queued_at": 300, "ttl": ttl, "reads": 1},  # a retry
+            {"PK": "BODYQ", "SK": "c", "queued_at": 200, "ttl": ttl, "tries": 1},  # failed once
+            {"PK": "BODYQ", "SK": "d", "queued_at": 250, "ttl": ttl}]
+    assert [r["SK"] for r in extract.queue_rows(None, NOW, rows)] == ["a", "c", "d", "b"]  # oldest first
+    assert [r["SK"] for r in extract.queue_rows(None, NOW, rows, fresh_first=True)] == ["d", "a", "b", "c"]
+
+    table = aws["public"]
+    keys(aws)
+    older, newer = WWW_URL, WWW_URL.replace("1001", "1002")
+    store.upsert(table, notice("kw-notice", 1001, "registration-scholarship", older, when=NOW - timedelta(hours=2)))
+    store.upsert(table, notice("kw-notice", 1002, "registration-scholarship", newer, when=NOW - timedelta(hours=1)))
+    calls = []
+    # plenty of calls left: the oldest row (one page a server and run)
+    extract.collect(NOW, table, fetch=fetcher(calls, {older: WWW_PAGE, newer: WWW_PAGE}), anthropic_client=FakeClaude(),
+                    cap=100)
+    assert calls == [older]
+    store.upsert(table, notice("kw-notice", 1003, "registration-scholarship", WWW_URL.replace("1001", "1003"),
+                               when=NOW - timedelta(minutes=30)))
+    calls.clear()
+    # the day's last calls: the newest notice first, not the row that has waited longest
+    pages = {newer: WWW_PAGE, WWW_URL.replace("1001", "1003"): WWW_PAGE}
+    extract.collect(NOW + timedelta(minutes=20), table, fetch=fetcher(calls, pages), anthropic_client=FakeClaude(),
+                    cap=1 + extract.NEAR_CAP)
+    assert calls == [WWW_URL.replace("1001", "1003")]
+
+
+def test_a_range_with_times_grounds_its_end_day():
+    day = date(2026, 11, 18)
+    for written in ("11. 3.(월) 10:00 ~ 18.(화) 17:00", "11.3.(월) 9:30~18.(수)", "11월 3일(월) 10:00 ~ 18일"):
+        assert extract._date_spots(day, f"신청기간: {written}"), written
+    assert not extract._date_spots(day, "11. 3.(월) 10:00 ~ 19.(목) 17:00")
+    assert not extract._date_spots(date(2026, 11, 17), "11. 3.(월) 10:00 ~ 18.(화) 17:00")  # 17:00 is a time
+    sent = "신청기간: 11. 3.(월) 10:00 ~ 18.(화) 17:00"
+    raw = {**ANSWER, "deadlines": [{"kind": "신청마감", "at": "2026-11-18T17:00", "text": ""}]}
+    assert len(extract.validate(raw, ITEM, sent, sent)[0]["deadlines"]) == 1  # a text-only read keeps it

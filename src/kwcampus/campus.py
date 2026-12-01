@@ -72,6 +72,28 @@ def parse_cafeteria(html: str) -> list[dict]:
     return days
 
 
+# The page says the cafeterias are closed (a vacation or holiday week): no table is expected then.
+_CLOSED = re.compile(r"방학|휴무|휴점|미운영|운영하지\s*않|운영\s*안\s*함|쉽니다")
+_ANY_DATE = re.compile(r"(\d{4})[-.](\d{1,2})[-.](\d{1,2})")
+
+
+def _menu_expected(html: str | None, today: date) -> bool:
+    """A page without a menu table is a layout change only on a weekday when a menu is expected: not on
+    a page that says the cafeterias are closed, nor on one whose dates are for another week."""
+    if today.weekday() >= 5:
+        return False
+    text = _text(BeautifulSoup(html or "", "html.parser"))
+    if _CLOSED.search(text):
+        return False
+    shown = []
+    for y, m, d in _ANY_DATE.findall(text):
+        try:
+            shown.append(date(int(y), int(m), int(d)))
+        except ValueError:
+            continue
+    return not shown or min(shown) <= today <= max(shown) or _monday(min(shown)) == _monday(today)
+
+
 def _range(text: str, year: int) -> tuple[str, str] | None:
     parts = _MD.findall(text)
     if not parts:
@@ -175,8 +197,10 @@ def run(now: datetime, table, clock: Callable[[], datetime] | None = None,
             table.put_item(Item={"PK": "CAMPUS#cafeteria", "SK": f"W#{week}", "days": days,
                                  "fetched_at": int(now.timestamp()),
                                  "ttl": int((now + timedelta(days=60)).timestamp())})
-        if not days:
-            out["cafeteria"] = reason if reason != "ok" else "no_table"
+        if not days and reason == "ok":
+            out["cafeteria"] = "no_table" if _menu_expected(html, today) else "closed"
+        elif not days:
+            out["cafeteria"] = reason
         elif week != monday:  # last week's page still up: tried again tomorrow at 07:30
             out["cafeteria"] = "stale_week"
         elif not any(d["meals"] for d in days):
@@ -207,7 +231,10 @@ def run(now: datetime, table, clock: Callable[[], datetime] | None = None,
         out[key] = f"{len(events)} events" if events else reason if reason != "ok" else "no_events"
 
     log("campus_ok", requests=www.sent, **out)
-    metrics(CampusFetched=www.sent)
+    # a page that came back but parsed to nothing (its layout changed): alarm kw-campus-parse-empty. Not next
+    # year's calendar: in December it is often not published yet, so an empty one is expected.
+    empty = (out.get("cafeteria") == "no_table") + (out.get("calendar") == "no_events")
+    metrics(CampusFetched=www.sent, CampusParseEmpty=empty)
     return out
 
 

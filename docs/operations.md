@@ -65,6 +65,7 @@ uv run --with 'botocore[crt]' python scripts/discord_setup.py --department-chann
   - 알람 줄은 그 기간에 ALARM으로 바뀐 `kw-*` 알람과 횟수입니다(`DescribeAlarmHistory`, 기간 시작 뒤에 상태가 바뀐 알람(`StateUpdatedTimestamp`)만 묻습니다): `- 알람: kw-bridge-5xx 14번, kw-bridge-errors 12번`. 08:40에 이미 OK로 돌아온 알람도 셉니다. 기간 안에 새로 울리진 않았지만 아직 ALARM인 알람은 `계속`으로 붙습니다. 없으면 `없음`.
   - ⚠️가 붙는 경우: 서버·게시판 꺼짐이나 잠시 멈춤, 공지 읽기 실패, 디스코드 DLQ나 대기 20개 이상, 기간 안에 울린 알람, 읽기가 나빠졌을 때(그 기간에 못 읽고 만료된 공지 3개 이상, 또는 읽기 큐의 가장 오래된 줄이 7일 이상), 못 읽은 항목. 만료 1~2개는 서버 하루 한도가 찼을 때 생기는 일이라 ✅ 아래 `읽기:` 줄에 숫자로만 보입니다.
   - '한동안 새 글 없음'은 메인 게시판 3일, 취업게시판 7일, 나머지 21일 기준이고 FAQ는 보지 않습니다.
+- **제보** (`/제보`, 제보하기 버튼): 적은 내용과 제보한 사람(멘션)이 #운영에 메시지로 올라옵니다. 서버에는 저장하지 않습니다. /privacy에 적은 대로 올라온 지 1년이 지난 제보 메시지는 운영자가 지웁니다(학기 초에 한 번 #운영에서 1년 넘은 `📝 새 제보`를 찾아 지움).
 - **알람** (`kw-opsalarm`, `opsalarm.handler`, 알람이 울릴 때): SNS `kw-alarms`를 구독해서 `kw-*` 알람이 ALARM으로 바뀌면 바로 한 줄을 올립니다. `🚨 kw-bridge-5xx 알람이 울렸어요 (5분에 12건, 기준 3)`. OK로 돌아오거나 INSUFFICIENT_DATA로 바뀐 건 올리지 않습니다.
   - 같은 알람은 6시간에 한 번만 올립니다. 그 사이에 또 울린 횟수는 kw-public `MARK#alarm/<알람 이름>`에 세어 두었다가 다음 줄에 붙입니다: `· 지난 알림 뒤 6시간 동안 14번 더`. 같은 알림이 두 번 와도 한 번만 셉니다(알람의 상태 변경 시각으로 구분). 늦게 도착한 예전 알림(상태 변경 시각이 마지막으로 본 것과 같거나 이른 것, 시각으로 비교)은 세지도 올리지도 않습니다. 사유의 첫 값이 숫자가 아니면 `N건` 부분만 빼고 올립니다.
   - 이 함수가 실패해서 울리는 `kw-opsalarm-errors`는 `kw-alarms`에 보내지 않습니다(자기 자신을 다시 부르게 돼서). 다음 날 아침 점검의 알람 줄에 나옵니다.
@@ -123,7 +124,7 @@ cd infra && npm install && ./node_modules/.bin/cdk synth
 bridge Lambda에는 kw-mcp의 서명된 릴리스가 그대로 들어갑니다(KLAS 로그인 코드를 PC 에이전트와 같이 씀). 서명은 여기서 하지 않습니다.
 
 1. kw-mcp에서 `scripts/release.sh`를 돌립니다. 작업 트리가 깨끗하고 HEAD에 `v<version>` 태그가 있어야 합니다. 테스트와 설치 확인을 거친 wheel, 의존성 고정 파일, Claude 데스크톱 확장(`kw-campus.mcpb`)을 이 Mac 키체인의 릴리스 키로 서명해 `latest.json`과 함께 `dist/release/`에 둡니다. `--dry-run`은 버리는 키로 서명한 연습본(`dist/release-dry-run/`)이라 배포할 수 없습니다.
-2. 여기서 `./scripts/build_lambda.sh`를 돌립니다. `../kw-mcp/dist/release`가 없거나 `kw_mcp.release check`(서명·해시 확인)를 통과하지 못하면 멈춥니다. 통과하면 그 wheel을 Lambda에 깔고, 같은 파일들(확장, wheel, 의존성 고정 파일, `latest.json`)을 `/dist/...`로 내려 주도록 복사합니다. kw-mcp가 다른 곳에 있으면 `KW_MCP_DIR`로 알려 줍니다.
+2. 여기서 `./scripts/build_lambda.sh`를 돌립니다. `src/kwcampus`, `infra/`, `scripts/run_public_mcp.sh`, `pyproject.toml`, `uv.lock` 중 커밋하지 않은 변경(새 파일 포함)이 있으면 멈춥니다. 번들에는 HEAD 커밋을 `kwcampus/BUILD_SHA`로 넣고, bridge가 인스턴스마다 첫 요청에서 `cold_start` 줄에 남깁니다(CloudWatch Logs Insights: `filter event = "cold_start"`로 지금 도는 버전 확인). `../kw-mcp/dist/release`가 없거나 `kw_mcp.release check`(서명·해시 확인)를 통과하지 못하면 멈춥니다. 통과하면 그 wheel을 Lambda에 깔고, 같은 파일들(확장, wheel, 의존성 고정 파일, `latest.json`)을 `/dist/...`로 내려 주도록 복사합니다. kw-mcp가 다른 곳에 있으면 `KW_MCP_DIR`로 알려 줍니다.
 3. 아래처럼 `cdk deploy`로 배포합니다.
 
 PC 에이전트는 `latest.json`을 보고 스스로 업데이트하므로, 에이전트를 바꿨다면 kw-mcp의 version을 꼭 올려 새로 릴리스하세요(같은 버전이면 아무도 받지 않음).
@@ -185,6 +186,17 @@ cd infra
 1. `/kw/collector/enabled=true`로 켜고, 첫 수집(기준점 저장)이 끝났는지 확인합니다.
 2. 집 PC의 kw-notice-mcp launchd 수집기를 끕니다. 두 곳이 같은 서버를 동시에 긁지 않게 하려는 것입니다.
 3. Discord 채널 ID와 봇 토큰을 넣은 뒤 `/kw/collector/notify=true`로 알림을 켭니다.
+
+## 알람 몇 가지
+
+- `kw-collector-code-error`: 수집기가 다른 게시판을 계속 돌리려고 삼킨 예외(`main_error`, `<게시판>_error` 로그)가 한 시간에 1번 이상. Lambda Errors에는 안 잡히는 코드 문제입니다. 로그에서 그 줄의 `error`(예외 이름)를 봅니다.
+- `kw-collector-heartbeat`: 평일 09~19시(KST)에 학교 홈페이지 공지 목록 요청(`Fetched`, 막힌 요청도 셈)이 두 시간 연속 0번. CloudWatch 알람은 시간대를 정할 수 없어 지표 계산식 `IF(DAY(m) <= 5 AND HOUR(m) <= 9, m, 1)`(UTC 00~09시 = KST 09~18시, 같은 요일)로 그 밖의 시간은 1로 둡니다. 일정이 멈췄거나, 서버가 쉬는 중(`kw-collector-blocked`가 같이 울림)이거나, 수집 스위치를 일부러 껐을 때 울립니다. 껐을 때는 다시 켤 때까지 무시합니다.
+- `kw-campus-parse-empty`: 학식·학사일정 페이지가 왔는데 하나도 읽지 못함(`no_table`, `no_events`). 페이지 모양이 바뀐 것이라 `campus.parse_cafeteria`·`parse_calendar`를 고칩니다. 식단이 비어 있는 주(`no_meals`, 방학)는 세지 않습니다. 표가 없는 학식 페이지(`no_table`)는 평일에, 페이지에 방학·휴무 같은 말이 없고 다른 주 날짜만 보이지 않을 때만 셉니다(아니면 `closed`). 12월에 읽는 다음 해 학사일정(`calendar_next_year`)은 아직 안 올라온 때가 많아 비어 있어도 세지 않습니다.
+- `kw-bridge-agent-breaker`: 응답 없는 PC로 가는 요청을 바로 끊은 횟수(`AgentOutcomeBreaker`)가 15분에 10번 이상. 한두 대가 잠들어 있는 건 정상이고, 많으면 에이전트 배포나 KLAS 쪽 문제를 봅니다(`kw-bridge-agent-timeouts`와 같이 봄).
+
+**복구**: `kw-public`과 `kw-delivery`는 시점 복구(PITR, 35일)가 켜져 있습니다. 되살릴 때는 새 테이블로 복원한 뒤 필요한 행만 옮깁니다(복원은 기존 테이블을 덮지 않음). 제목 속 이름을 지워 달라는 요청을 처리했으면 백업에는 35일 동안 남는다고 답합니다(/privacy에 적음). `kw-bridge`에는 켜지 않습니다(/privacy: 기기·연결 기록 백업 없음).
+
+**알림 재시도**: `kw-remind-tick`(D-day 알림)만 한 번 다시 시도합니다(일정의 재시도 1번, Lambda 비동기 재시도 1번). sender가 단계별 알림과 마감 처리를 `kw-delivery`에 기록하므로 다시 돌아도 두 번 올라가지 않습니다. 나머지 일정은 재시도하지 않습니다.
 
 ## 알람 대응: 스트림 DLQ (`kw-stream-dlq`)
 

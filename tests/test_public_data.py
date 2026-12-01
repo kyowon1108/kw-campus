@@ -2,6 +2,7 @@
 
 import time
 from datetime import date
+from decimal import Decimal
 
 import pytest
 
@@ -155,7 +156,7 @@ def facts(**extra):
     base = {"deadlines": [{"kind": "신청마감", "at": "2026-11-18T23:59:59+09:00", "text": "11.18.(수) 24:00까지"}],
             "target": "재학생", "eligibility": ["직전학기 12학점 이상"], "how_to_apply": "KLAS > 장학 > 장학금신청",
             "amount": "200만원", "contact_office": "학생복지팀 (02-940-5114)", "category_hint": "장학",
-            "summary": "재학생 대상 2학기 장학생 선발", "sources_used": ["body"]}
+            "summary": "재학생 대상 2학기 장학생 선발", "sources_used": ["body"], "confidence": Decimal("0.9")}
     return {**base, **extra}
 
 
@@ -182,3 +183,38 @@ def test_search_never_reaches_what_the_facts_mask(table):
     assert public_data.search(table, "홍길동") == [] and public_data.search(table, "hong@kw.ac.kr") == []
     assert public_data.search(table, "5114") == []  # the contact line is not searched
     assert ids(public_data.search(table, "조교에게 제출")) == ["1"]  # what is shown is searched
+
+
+def test_only_sure_fully_read_facts_are_served_and_only_a_deadline_is_called_one(table, monkeypatch):
+    monkeypatch.setattr(public_data, "_today", lambda: date(2026, 11, 5))
+    event = [{"kind": "행사", "at": "2026-11-12", "text": "설명회"}]
+    put(table, "kw-notice", 1, "장학생 선발", "registration-scholarship", extracted=facts())
+    put(table, "kw-notice", 2, "장학 설명회", "registration-scholarship", extracted=facts(deadlines=event))
+    put(table, "kw-notice", 3, "근로장학 안내", "registration-scholarship", extracted=facts(confidence=Decimal("0.6")))
+    put(table, "kw-notice", 4, "교외장학 안내", "registration-scholarship", extracted=facts(),
+        read={"status": "partial", "body": "ok", "images": {"found": 2, "read": 1}, "files": {"found": 0, "read": 0}})
+    # the text read in full, a poster skipped for good (too big): the facts are served, with the gap
+    put(table, "kw-notice", 5, "국가장학 안내", "registration-scholarship", extracted=facts(),
+        read={"status": "complete", "body": "ok", "images": {"found": 2, "read": 1}, "files": {"found": 0, "read": 0}})
+    put(table, "kw-notice", 6, "학과장학 안내", "registration-scholarship", extracted=facts(),
+        read={"status": "privacy_skip", "body": "ok", "images": {"found": 1, "read": 0}, "files": {"found": 0, "read": 0}})
+    for n, status in ((7, "failed"), (8, "title_only")):
+        put(table, "kw-notice", n, f"장학 안내 {n}", "registration-scholarship", extracted=facts(),
+            read={"status": status, "body": "ok", "images": {"found": 0, "read": 0}, "files": {"found": 0, "read": 0}})
+    put(table, "kw-notice", 9, "장학 안내 9", "registration-scholarship", extracted=facts(),  # a retry planned
+        read={"status": "partial", "body": "ok", "retry_at": 4_000_000_000, "images": {"found": 1, "read": 0},
+              "files": {"found": 0, "read": 0}})
+    rows = {r["post_id"]: r for r in public_data.latest(table, limit=10)}
+    assert rows["1"]["deadline"]["at"] == "2026-11-18T23:59:59+09:00" and rows["1"]["deadline_kind"] == "신청마감"
+    # an event is no 마감: no "deadline", its date stays in the facts with its kind
+    assert rows["2"]["deadline"] is None and rows["2"]["deadline_kind"] is None
+    assert rows["2"]["extracted"]["deadlines"] == event
+    for full in ("5", "6"):
+        assert rows[full]["extracted"]["target"] == "재학생" and rows[full]["deadline_kind"] == "신청마감"
+    assert rows["6"]["read"] == {"status": "privacy_skip", "missing": ["images"]}
+    for unsure in ("3", "4", "7", "8", "9"):  # title, link and dates only
+        assert not {"extracted", "deadline", "deadline_kind"} & set(rows[unsure])
+        assert rows[unsure]["title"] and rows[unsure]["url"] and rows[unsure]["posted_date"] == TODAY
+    assert rows["4"]["read"] == {"status": "partial", "missing": ["images"]}
+    assert ids(public_data.latest(table, open_only=True)) == ["6", "5", "1"]
+    assert ids(public_data.search(table, "12학점")) == ["6", "5", "2", "1"]  # unsure facts aren't searched either

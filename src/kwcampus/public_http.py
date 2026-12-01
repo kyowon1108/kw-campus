@@ -45,7 +45,8 @@ INSTRUCTIONS = """\
 """
 READ_ONLY = ToolAnnotations(readOnlyHint=True, idempotentHint=True, openWorldHint=False)
 
-mcp = MCPServer("kw-campus-public", instructions=INSTRUCTIONS, log_level="WARNING")
+mcp = MCPServer("kw-campus-public", instructions=INSTRUCTIONS, log_level="WARNING",
+                subscriptions=False)  # no never-ending subscriptions/listen stream on Lambda (see bridge/app.py)
 # The SDK logs every failed tool call at INFO with its arguments' error text. Set explicitly: only
 # the first MCPServer's log_level reaches basicConfig, and this module is imported first.
 logging.getLogger("mcp").setLevel(logging.WARNING)
