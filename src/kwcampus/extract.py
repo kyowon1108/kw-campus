@@ -3,16 +3,19 @@
 When the collector stores a new notice (no seed row) or one whose title or updated date (수정일)
 changed, store.upsert queues its page (PK "BODYQ"). The collector's page runs (between the list runs, 10
 minutes after each) call collect(): oldest first, at most one page per server and run, through the same
-per-server gate (politeness.acquire) and daily cap as the list pages. A page read only takes what the
-day's cap has to spare after the list requests still planned today (_reserve), so it never costs a list
-run its turn; a page that gets no turn waits for a later run (the queue row lives 14 days). Right after the
+per-server gate (politeness.acquire: the gap, the cool-down, the off switch) as the list pages. Page reads
+count against the server's own body pool (politeness pool "body", config.BODY_DAILY_EXTRA: www 40, a
+department server 16 a KST day), apart from the list cap, so neither ever costs the other its turn. The small
+outside sites (smallboards) have no body pool: there a page read only takes what the day's cap has to spare
+after the list requests still planned today (_reserve). A page that gets no turn waits for a later run (the
+queue row lives 14 days). Right after the
 page come its own images and attachment files, a few seconds apart and from the same spare (notice_assets:
 the rules, the request budget and the time limit are there). scripts/collector_admin.py extract-backfill
 reads older notices on the owner's machine, with the same rules and code (notice_assets).
 
 Every queued notice is read, whatever its channel (일반 and the FAQ included). Each server has its own
 page layout (_PAGES): the www boards (메인 공지, 취업게시판, FAQ), the A-group department boards, the B-group
-boards, the 인공지능융합대학 site and 총동문회's gnuboard (smallboards). 총학생회's text comes with its list
+boards, 화학과's superboard (C), the 인공지능융합대학 site and 총동문회's gnuboard (smallboards). 총학생회's text comes with its list
 (on the queue row, masked; its poster from Supabase storage, notice_assets.read_thumbnail). A notice with no
 page to read gets a title_only record saying why (reader_of: 현장실습's robots.txt allows its home page only;
 the Wix blog feeds give no text) and no request.
@@ -28,11 +31,10 @@ text (body_hash) and assets (assets_fp) are both unchanged makes no model call a
 file; a changed poster or file alone is read again. A title that may name people (routing.name_risk) gets
 its text read and nothing else: privacy_skip, final.
 
-The model: on AWS, OpenAI's Responses API (the collector Lambda sets KW_EXTRACT_PROVIDER=openai;
-model KW_EXTRACT_MODEL, default gpt-5.4-mini, structured output, images as input_image parts). Off
-Lambda the default is Claude through the Anthropic API (KW_EXTRACT_PROVIDER=anthropic; default
-claude-opus-5-5, effort low, structured output, server-side refusal fallback); the backfill always asks
-Claude. Fallback, the same both ways: when the chosen provider's key is missing, refused (401/403),
+The model: Claude through the Anthropic API, on AWS too since 2026-12-01 (the collector Lambda sets
+KW_EXTRACT_PROVIDER=anthropic; default claude-opus-5-5, effort low, structured output, server-side refusal
+fallback); the backfill always asks Claude. KW_EXTRACT_PROVIDER=openai picks OpenAI's Responses API instead
+(model KW_EXTRACT_MODEL, default gpt-5.4-mini, structured output, images as input_image parts). Fallback, the same both ways: when the chosen provider's key is missing, refused (401/403),
 revoked or out of credit (Anthropic's 402, OpenAI's 429 insufficient_quota), the run goes on with the
 other provider, but only if that one's key is in SSM; without one the page stays queued for a later
 run. ExtractAuthFail counts each failing key (a fallback key that isn't there is no failure). The
@@ -100,7 +102,13 @@ from kwcampus import (
     store,
     wixfeeds,
 )
-from kwcampus.config import COLLECTOR_VERSION, KST, NOTICE_TTL, WWW_DAILY_CAP
+from kwcampus.config import (
+    BODY_DAILY_EXTRA,
+    COLLECTOR_VERSION,
+    KST,
+    NOTICE_TTL,
+    WWW_DAILY_CAP,
+)
 from kwcampus.fetch import TLS, WORST_CASE_S, fetch_list_page, is_challenge
 from kwcampus.kwnotice.redaction import looks_like_full_name, redact_body, redact_text
 from kwcampus.kwnotice.source import NOTICE_HOST
@@ -120,7 +128,7 @@ KEY_PARAMS = {"anthropic": "/kw/collector/anthropic-api-key", "openai": "/kw/col
 _KEY_SHAPES = {"anthropic": re.compile(r"sk-ant-[A-Za-z0-9_\-]{16,400}"),
                "openai": re.compile(r"sk-[A-Za-z0-9_\-]{16,400}")}
 CAP_PARAM = "/kw/collector/extract-daily-cap"
-DEFAULT_CAP = 40
+DEFAULT_CAP = 80  # ~60 new or edited notices a weekday since page reads got their own budget, plus the sweep
 # Of those, the sweep of older notices (sweep.py) never takes the last DEFAULT_SWEEP_RESERVE: they are for
 # new and edited notices. SSM SWEEP_RESERVE_PARAM overrides it; no parameter is needed.
 SWEEP_RESERVE_PARAM = "/kw/collector/extract-sweep-reserve"
@@ -166,18 +174,34 @@ class Page:
     # download.php), so they are never asked for; the page's images still are.
     files: bool = True
     dated: str = ""  # where the page shows its full posting date ("26-08-28 14:06"): corrects a guessed year
+    # Page reads' own requests a KST day (config.BODY_DAILY_EXTRA, politeness pool "body"), apart from the list
+    # cap; 0 (the small outside sites, rulewatch's www): they share daily_cap, after the list runs' share.
+    body_cap: int = 0
+
+    @property
+    def pool(self) -> str | None:
+        """The politeness pool a page read of this server counts against."""
+        return "body" if self.body_cap else None
+
+    @property
+    def read_cap(self) -> int:
+        """The daily cap a page read of this server is checked against (that pool's)."""
+        return self.body_cap or self.daily_cap
 
 
 _WWW_BODY = ".board-view-box li.contents"
+_WWW_READS, _DEPT_READS = BODY_DAILY_EXTRA["www"], BODY_DAILY_EXTRA["dept"]
 _PAGES: dict[str, Page] = {
-    "kw-notice": Page(NOTICE_HOST, WWW_DAILY_CAP, NOTICE_HOST, _WWW_BODY),
-    "kw-job": Page(NOTICE_HOST, WWW_DAILY_CAP, NOTICE_HOST, _WWW_BODY),
-    "kw-faq": Page(NOTICE_HOST, WWW_DAILY_CAP, NOTICE_HOST, _WWW_BODY),  # the same board engine
-    aicon.SOURCE: Page(aicon.SERVER, deptboards.DAILY_CAP, aicon.HOST, "td.view_td"),
-    **{b.source: Page(b.server, deptboards.DAILY_CAP, b.host, "td.view_td" if b.group == "B" else ".view_con",
-                      b.encoding) for b in deptboards.BOARDS},
+    "kw-notice": Page(NOTICE_HOST, WWW_DAILY_CAP, NOTICE_HOST, _WWW_BODY, body_cap=_WWW_READS),
+    "kw-job": Page(NOTICE_HOST, WWW_DAILY_CAP, NOTICE_HOST, _WWW_BODY, body_cap=_WWW_READS),
+    # the same board engine
+    "kw-faq": Page(NOTICE_HOST, WWW_DAILY_CAP, NOTICE_HOST, _WWW_BODY, body_cap=_WWW_READS),
+    aicon.SOURCE: Page(aicon.SERVER, deptboards.DAILY_CAP, aicon.HOST, "td.view_td", body_cap=_DEPT_READS),
+    **{b.source: Page(b.server, deptboards.DAILY_CAP, b.host, deptboards.BODY[b.group], b.encoding, body_cap=_DEPT_READS)
+       for b in deptboards.BOARDS},
     # gnuboard: the images attached to the post, then its body; no files (download.php wants the viewing
-    # session); the post's own date. The board is read every 4 hours: its own checks are the reserve.
+    # session); the post's own date. The board is read every 4 hours: its own checks are the reserve. No body
+    # pool: its page reads share the board's own cap (smallboards), as before.
     smallboards.ALUMNI.source: Page(smallboards.ALUMNI.server, smallboards.ALUMNI.daily_cap, smallboards.ALUMNI.host,
                                     "#bo_v_img, #bo_v_con", check_every=smallboards.ALUMNI.every, files=False,
                                     dated="#bo_v_info .if_date"),
@@ -303,11 +327,12 @@ def _reserve(page: Page, now: datetime) -> int:
 
 
 def spare(table, page: Page, now: datetime) -> int:
-    """Requests this server's daily cap still has today after the list runs' share."""
+    """Requests left today for reading this server's pages: what its body pool (page.body_cap) has left; on a
+    server without one (smallboards, rulewatch's www), what its daily cap has after the list runs' share."""
     state = politeness.state(table, page.origin)
-    today = now.astimezone(KST).strftime("%Y-%m-%d")
-    count = int(state.get("day_count", 0)) if state.get("day") == today else 0
-    return max(0, page.daily_cap - count - _reserve(page, now))
+    if page.body_cap:
+        return max(0, page.body_cap - politeness.day_count(state, now, "body"))
+    return max(0, page.daily_cap - politeness.day_count(state, now) - _reserve(page, now))
 
 
 def daily_cap() -> int:
@@ -1412,7 +1437,8 @@ def collect(now: datetime, table, fetch=fetch_list_page, clock: Callable[[], dat
             # back once the notice is done. Without a spare request beyond the page, they wait for a retry.
             short = left > 1 and not name_risk(str(notice.get("category_id") or ""), str(notice.get("title") or ""))
             gap = timedelta(seconds=max(politeness.ASSET_GAP_S, politeness.crawl_delay(url))) if short else None
-            if not politeness.acquire(table, page.origin, clock(), daily_cap=page.daily_cap, interval=gap).granted:
+            if not politeness.acquire(table, page.origin, clock(), daily_cap=page.read_cap, interval=gap,
+                                      pool=page.pool).granted:
                 counts["gate"] += 1
                 continue
             try:

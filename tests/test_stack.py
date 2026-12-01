@@ -35,7 +35,7 @@ def route_targets(t: Template) -> dict[str, str]:
 
 def test_functions_and_tables(tmp_path):
     t = template(tmp_path)
-    t.resource_count_is("AWS::Lambda::Function", 12)  # kw-opsdigest and kw-rulewatch added
+    t.resource_count_is("AWS::Lambda::Function", 13)  # kw-opsdigest, kw-rulewatch and kw-opsalarm added
     t.resource_count_is("AWS::DynamoDB::Table", 3)
     t.has_resource_properties("AWS::DynamoDB::Table", {
         "TableName": "kw-public",
@@ -292,6 +292,17 @@ def test_agent_outcome_alarms_match_the_bridge_counters(tmp_path):
         assert a["ComparisonOperator"] == "GreaterThanOrEqualToThreshold"
 
 
+def test_requests_cut_at_the_bridge_deadline_raise_an_alarm(tmp_path):
+    """The bridge app emits BridgeDeadline (KwCampus, no dimensions) for each request it cuts at 25 s."""
+    alarms = {a["Properties"]["AlarmName"]: a["Properties"]
+              for a in template(tmp_path).find_resources("AWS::CloudWatch::Alarm").values()}
+    a = alarms["kw-bridge-deadline"]
+    assert (a["Namespace"], a["MetricName"], a["Statistic"]) == ("KwCampus", "BridgeDeadline", "Sum")
+    assert (a["Period"], a["EvaluationPeriods"], a["Threshold"]) == (300, 1, 3) and "Dimensions" not in a
+    assert a["ComparisonOperator"] == "GreaterThanOrEqualToThreshold"
+    assert len(a["AlarmActions"]) == 1 and a["AlarmActions"] == alarms["kw-bridge-agent-timeouts"]["AlarmActions"]
+
+
 def test_refused_websocket_signatures_count_as_device_signature_refusals(tmp_path):
     t = template(tmp_path)
     filters = [f["Properties"] for f in t.find_resources("AWS::Logs::MetricFilter").values()]
@@ -359,12 +370,12 @@ def test_connect_claim_has_its_own_limit(tmp_path):
     assert stage["RouteSettings"]["POST /connect/claim"] == {"ThrottlingRateLimit": 2, "ThrottlingBurstLimit": 5}
 
 
-def test_collector_extracts_with_openai_and_has_room_for_images_and_files(tmp_path):
+def test_collector_extracts_with_claude_and_has_room_for_images_and_files(tmp_path):
     t = template(tmp_path)
     (fn,) = [f["Properties"] for f in t.find_resources("AWS::Lambda::Function").values()
              if f["Properties"]["FunctionName"] == "kw-collector"]
     variables = fn["Environment"]["Variables"]
-    assert variables["KW_EXTRACT_PROVIDER"] == "openai" and "KW_EXTRACT_MODEL" not in variables  # gpt-5.4-mini
+    assert variables["KW_EXTRACT_PROVIDER"] == "anthropic" and "KW_EXTRACT_MODEL" not in variables  # claude-opus-5-5
     assert fn["MemorySize"] == 512 and fn["Timeout"] == 150
 
 
@@ -424,12 +435,16 @@ def test_ops_digest_reads_only_what_it_counts(tmp_path):
     by_action = {tuple(s["Action"]) if isinstance(s["Action"], list) else s["Action"]: s
                  for s in statements if "dynamodb" not in str(s["Action"])}
     assert set(by_action) == {"sqs:GetQueueAttributes", "sqs:SendMessage",
-                              ("cloudwatch:GetMetricData", "cloudwatch:DescribeAlarms")}
+                              ("cloudwatch:GetMetricData", "cloudwatch:DescribeAlarms"),
+                              "cloudwatch:DescribeAlarmHistory"}
     queues = by_action["sqs:GetQueueAttributes"]["Resource"]
     assert queues == [{"Fn::GetAtt": ["DiscordQueueF83490F5", "Arn"]}, {"Fn::GetAtt": ["DiscordDlq7CEACF49", "Arn"]}]
     assert by_action["sqs:SendMessage"]["Resource"] == {"Fn::GetAtt": ["DiscordQueueF83490F5", "Arn"]}
     # read-only CloudWatch calls that AWS doesn't scope to a resource
     assert by_action[("cloudwatch:GetMetricData", "cloudwatch:DescribeAlarms")]["Resource"] == "*"
+    # the alarm history takes a resource: the kw-* alarms only (opsdigest asks one alarm at a time)
+    history = by_action["cloudwatch:DescribeAlarmHistory"]["Resource"]["Fn::Join"][1]
+    assert history[0] == "arn:aws:cloudwatch:ap-northeast-2:" and history[-1] == ":alarm:kw-*"
     text = str(statements)
     assert "ssm:" not in text and "PutItem" not in text and "UpdateItem" not in text and "Scan" not in text
     assert "INVITE#" not in text and "DMEMBER#" not in text  # counters only, never an invite or a member
@@ -481,3 +496,36 @@ def test_invites_ssm_off_drops_the_token_list_everywhere(tmp_path):
     env = variables(off)
     assert {name for name, v in env.items() if v.get("KW_INVITES_SSM") == "0"} == {
         "kw-bridge", "kw-bridgeresult", "kw-publicmcp"}
+
+
+def test_alarms_reach_the_ops_channel_through_their_own_small_function(tmp_path):
+    """kw-alarms → kw-opsalarm (opsalarm.handler) → an "ops" job: no Discord secret, its own state rows
+    only, and its own Errors alarm publishes nowhere (it would call itself)."""
+    t = template(tmp_path)
+    functions = {f["Properties"]["FunctionName"]: (n, f["Properties"])
+                 for n, f in t.find_resources("AWS::Lambda::Function").items()}
+    logical, fn = functions["kw-opsalarm"]
+    assert (fn["Handler"], fn["Timeout"]) == ("kwcampus.opsalarm.handler", 30)
+    assert set(fn["Environment"]["Variables"]) == {"KW_PUBLIC_TABLE", "KW_DELIVERY_TABLE", "KW_DISCORD_QUEUE_URL"}
+    t.has_resource_properties("AWS::SNS::Subscription", {
+        "Protocol": "lambda", "TopicArn": {"Ref": "Alarms04B5A0BF"}, "Endpoint": {"Fn::GetAtt": [logical, "Arn"]}})
+    t.has_resource_properties("AWS::Lambda::Permission", {
+        "Principal": "sns.amazonaws.com", "SourceArn": {"Ref": "Alarms04B5A0BF"},
+        "FunctionName": {"Fn::GetAtt": [logical, "Arn"]}})
+    t.has_resource_properties("AWS::Lambda::EventInvokeConfig", {
+        "MaximumRetryAttempts": 2, "MaximumEventAgeInSeconds": 3600, "FunctionName": {"Ref": logical}})
+    statements = _statements(t, "OpsAlarmServiceRole")
+    by_action = {s["Action"]: s for s in statements}
+    assert set(by_action) == {"dynamodb:UpdateItem", "sqs:SendMessage"}
+    assert by_action["dynamodb:UpdateItem"]["Resource"] == {"Fn::GetAtt": ["PublicD0AE4A11", "Arn"]}
+    assert by_action["dynamodb:UpdateItem"]["Condition"] == {
+        "ForAllValues:StringLike": {"dynamodb:LeadingKeys": ["MARK#alarm/*"]}}
+    assert by_action["sqs:SendMessage"]["Resource"] == {"Fn::GetAtt": ["DiscordQueueF83490F5", "Arn"]}
+    alarms = {a["Properties"]["AlarmName"]: a["Properties"] for a in t.find_resources("AWS::CloudWatch::Alarm").values()}
+    own = alarms["kw-opsalarm-errors"]
+    assert own["MetricName"] == "Errors" and "AlarmActions" not in own
+    assert all(a.get("AlarmActions") == [{"Ref": "Alarms04B5A0BF"}] for name, a in alarms.items()
+               if name != "kw-opsalarm-errors")
+    from kwcampus import opsalarm
+
+    assert opsalarm.ALARM_MARK == "MARK#alarm/"

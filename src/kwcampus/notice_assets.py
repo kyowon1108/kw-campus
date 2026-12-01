@@ -3,9 +3,10 @@ page runs (page_run) and the operator's backfill (scripts/collector_admin.py ext
 
 kw_mcp.notices reads them: only the collectors' hosts (and Wix's file host, which the gate here
 refuses), redirects checked hop by hop, size and time caps, HTTP/1.1, no cookies. The gate here adds
-the collectors' rules: robots records, the per-server gate and daily cap in kw-public, and only what
-that cap has to spare after today's list runs (extract.spare). What a server answers counts for its
-gate (WatchedTransport). The same rules hold for both callers:
+the collectors' rules: robots records, the per-server gate in kw-public, and only what the server's page
+reads have left today (extract.spare: its body pool, config.BODY_DAILY_EXTRA; on the small outside sites,
+what the daily cap has after today's list runs). What a server answers counts for its gate
+(WatchedTransport). The same rules hold for both callers:
 - up to MAX_IMAGES images the notice itself shows (posters), IMAGE_BYTES at most together; kw_mcp
   takes PNG, JPEG, GIF and WebP only, up to 1.5 MB each, skips icons and downscales nothing;
 - the text of up to MAX_ATTACHMENTS files (PDF, HWP, HWPX, DOCX, XLSX, read by kw_mcp.attachments),
@@ -18,7 +19,8 @@ gate (WatchedTransport). The same rules hold for both callers:
 A page run has already fetched the page with the collector's own fetch: kw_mcp gets it from memory
 (PageInHand), so listing what the page shows costs no request, and only the images and files go out. They
 follow the page politeness.ASSET_GAP_S apart (a browser opening the notice loads them all at once), each
-through politeness.acquire, so each counts against the server's daily cap. They are read only when the
+through politeness.acquire, so each counts against the server's page-read budget (the body pool where the
+server has one, else its daily cap). They are read only when the
 page's server has a spare request for every planned one. A notice makes at most its planned requests plus
 ASSET_SLACK (an image kw_mcp finds to be an icon, a redirect), at most 1 + 8 with the page, and never one
 the gate's spare check refuses. Then each server asked gets its full minute again (politeness.rest). The
@@ -77,8 +79,9 @@ THUMB_BYTES = 1536 * 1024  # kw_mcp.notices.Limits.image_bytes
 
 
 def margin(page) -> int:
-    """Spare requests of a server the nightly sweep never takes: a tenth of its daily cap, at least one."""
-    return max(1, int(page.daily_cap) // 10)
+    """Spare requests of a server the nightly sweep never takes: a tenth of its page-read cap (the body pool,
+    extract.Page.read_cap), at least one."""
+    return max(1, int(page.read_cap) // 10)
 
 
 def file_wanted(name: str) -> bool:
@@ -195,7 +198,7 @@ def _skip_all(got: Assets, images: list, files: list, reason: str) -> Assets:
 class PoliteGate:
     """kw_mcp.notices' gate: the collectors' per-server gate in kw-public. Waits out the gap between two
     requests to a server; refuses a host the collectors don't read, a path robots.txt disallows, and a
-    server whose daily cap has nothing to spare after today's list runs. A refusal carries its reason as
+    server with no page-read request left today (extract.spare). A refusal carries its reason as
     the second argument (kw_mcp.notices.Refused.reason): off_host, budget, resting or time.
 
     A page run also passes `fetched` (the page it already has: kw_mcp asks for it, PageInHand hands it
@@ -215,8 +218,8 @@ class PoliteGate:
         self.origins: set[str] = set()  # servers a request went to through this gate
 
     def extra(self, now: datetime) -> int:
-        """Requests above our own daily cap, only while no list run is left today (weekends, or after the
-        last weekday run): the collectors check the plain cap, so an extra taken earlier would cost them."""
+        """Requests above the page-read cap, only while no list run is left today (weekends, or after the last
+        weekday run): the page runs check the plain cap, so an extra taken earlier would cost them."""
         return self.extra_today if extract.runs_left(now) == 0 else 0
 
     async def before(self, url: str) -> None:
@@ -237,8 +240,8 @@ class PoliteGate:
                 raise self.refused(f"{host}: 오늘 이 서버에 보낼 수 있는 요청을 다 썼습니다.", "budget")
             # a shorter gap never undercuts the host's robots.txt Crawl-delay (job.kw.ac.kr: 10 s)
             interval = self.interval and max(self.interval, timedelta(seconds=politeness.crawl_delay(url)))
-            permit = politeness.acquire(self.public, page.origin, now, daily_cap=page.daily_cap + extra,
-                                        interval=interval)
+            permit = politeness.acquire(self.public, page.origin, now, daily_cap=page.read_cap + extra,
+                                        interval=interval, pool=page.pool)
             if permit.granted:
                 self.origins.add(page.origin)
                 if self.budget is not None:

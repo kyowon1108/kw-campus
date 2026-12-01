@@ -44,6 +44,7 @@ class Feed:
     key: str  # source and category id are "dept-<key>"
     name: str  # what users see as the category and department
     host: str
+    college: str  # its college's subscription topic (topics.TOPICS)
 
     @property
     def source(self) -> str:
@@ -59,8 +60,8 @@ class Feed:
 
 
 FEEDS: tuple[Feed, ...] = (
-    Feed("architecture", "건축학과", "www.kwuarchitecture.com"),
-    Feed("media", "미디어커뮤니케이션학부", "www.kwmedia.info"),
+    Feed("architecture", "건축학과", "www.kwuarchitecture.com", "eng"),
+    Feed("media", "미디어커뮤니케이션학부", "www.kwmedia.info", "chss"),
 )
 
 

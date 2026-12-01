@@ -1,10 +1,11 @@
-"""Department and college boards, and school offices' boards, on two shared PHP board engines.
+"""Department and college boards, and school offices' boards, on shared PHP board engines.
 
 A group: list `<page>.php?BoardMode=list&BOARD_CODE=<code>&CURRENT_PAGE=1` (just `<page>.php` for a
 board without a BOARD_CODE: 경력개발팀 pages with ?tpage=), post `?BoardMode=view&UID=<n>`, rows in
 `table.board_table`, pinned rows `tr.notice_tr`.
 B group (the aicon-style engine): list `<page>.php`, post `?admin_mode=read&no=<n>`, rows in
 `table.board_list` or `table.board-list`, pinned rows without a number.
+C group (superboard, 화학과 only): list `<path>`, post `<path>?viewMode=view&idx=<n>`, rows in `table.list_tbl`.
 Page 1 shows every pinned post plus the newest normal ones, and some departments post new items
 mostly as pinned, so pinned rows are read too. A post not stored before is new when its number is
 above the highest on the last page read, or when it was posted in the last 14 days (a board that
@@ -12,8 +13,9 @@ renumbered, a row that failed to parse once); an older one turning up (a post sl
 page 1, or one re-added after the TTL) is stored quietly. A page whose highest number went down is
 logged (UidRegressed): a deleted newest post or a renumbered board.
 
-The school sites sit on four outside servers, many host names each, so the politeness gate is per
-server: one request per collector run, to the server's board checked least recently (round-robin).
+The school sites sit on four outside servers, many host names each, and 화학과 on a fifth (its own), so the
+politeness gate is per server: one request per collector run, to the server's board checked least recently
+(round-robin).
 E3 also serves the 인공지능융합대학 widget (aicon.py); the widget and E3's boards take turns.
 A board's own trouble (404, a redirect, a changed page) backs off only that board; 403/429/a
 challenge page and connection failures or 5xx count for the server (politeness.py).
@@ -23,14 +25,18 @@ A department's or college's board has the category "dept-<key>" (routing: the �
 college's topic); a school office's or funded program's board on the same servers (사업단, 센터,
 경력개발팀, 국제처, 일반대학원) has "office-<key>", and routing.CATEGORY_TO_CHANNEL gives each its channel.
 The 전자정보공과대학 notice is mirrored on every department site; it is collected once, from ei.
-To add a board, append a row to BOARDS. Department names live only there (they change in 2028).
+To add a board, append a row to BOARDS. Department names and colleges live only there (they change in 2028);
+routing, public_data, extract, opsdigest and the bridge derive their tables from it.
+A department's second board has a label of its own (the category) and keeps the department's name
+(`department`, stored on its notices), so a student of that department still gets its posts.
 
 Request budget per server and weekday (31 list runs: every 20 min 09:00-18:40, and 21:00). A board
 adds no request, only a longer wait for each board on its server:
-  E1  11 boards                 31 requests, each board every 11 runs (3 h 40 min)
-  E2  12 boards                 31 requests, each board every 12 runs (4 h)
-  E3   9 boards + aicon widget  31 requests, the widget every other run, each board every 18 runs (6 h)
+  E1  12 boards                 31 requests, each board every 12 runs (4 h)
+  E2  11 boards                 31 requests, each board every 11 runs (3 h 40 min)
+  E3  10 boards + aicon widget  31 requests, the widget every other run, each board every 20 runs (6 h 40 min)
   E4   2 boards                 31 requests, each board every 2 runs (40 min)
+  E5   1 board                  31 requests, the board every run (20 min)
 So DAILY_CAP stays 32 a server (31 + a spare), and the page runs' reserve (extract._reserve: one
 request for each list run still to come) stays the same; pages get what the cap has left over.
 job.kw.ac.kr asks for Crawl-delay: 10: list requests are a minute apart (politeness.MIN_INTERVAL), and a
@@ -54,11 +60,13 @@ from kwcampus.kwnotice.redaction import redact_text
 from kwcampus.kwnotice.values import DUID, SourceURL
 from kwcampus.obs import log, metrics
 
-SERVER_E1 = "61.111.8.4"  # ei, ee, elcomm, radiowave, electric, snme, semicon, law, job, startup.kw.ac.kr
-SERVER_E2 = "61.111.6.200"  # archi, chss, korean, english, psy, dnaci, kwpa, biz, kwiie, humanrights, oia, grad
-# aicon (ce, cs, ic, cni), kwlife, kwlaw, kwgame, kwsports, ingenium, semi, huss, inno, liberal
-SERVER_E3 = "211.233.72.248"
-SERVER_E4 = "114.203.87.122"  # chemng, sports
+# The outside servers (by address); which hosts sit on each is each board's row (Board.server), and the
+# budget in the module docstring is checked against BOARDS (tests/test_deptboards.py).
+SERVER_E1 = "61.111.8.4"
+SERVER_E2 = "61.111.6.200"
+SERVER_E3 = "211.233.72.248"  # also aicon.kw.ac.kr (ce, cs, ic, cni): the widget, aicon.py
+SERVER_E4 = "114.203.87.122"
+SERVER_E5 = "3.36.236.195"  # chem.kw.ac.kr alone (AWS EC2, checked 2026-12-01)
 # The collector runs 30 times a weekday (every 20 min, 09:00-18:40) and at 21:00, one request per
 # server each; the cap keeps manual or overlapping runs from adding more. Each board is read every
 # <boards on its server> runs (the budget in the module docstring).
@@ -69,7 +77,7 @@ BOARD_BACKOFF = timedelta(hours=2)  # a board's own failures: 2 h, 4 h, ... up t
 @dataclass(frozen=True)
 class Board:
     key: str  # source "dept-<key>"; lowercase letters only (kw-mcp reads post ids "dept-<key>-<n>")
-    name: str  # what users see as the category and department
+    name: str  # what users see as the category (and the department, unless `department` says otherwise)
     host: str
     path: str  # the list page
     code: str  # BOARD_CODE ("" for the B group, and for an A board without one)
@@ -77,6 +85,12 @@ class Board:
     server: str = SERVER_E1
     group: str = "A"
     office: bool = False  # a school office's or program's board, not a department's: category "office-<key>"
+    department: str = ""  # stored on its notices; "" is the name (a department's second board names its own)
+    college: str = ""  # its college's subscription topic (topics.TOPICS); "" for an office's board
+
+    def __post_init__(self) -> None:
+        if not self.department:
+            object.__setattr__(self, "department", self.name)
 
     @property
     def source(self) -> str:
@@ -88,63 +102,72 @@ class Board:
 
     @property
     def list_url(self) -> str:
-        if self.group == "B" or not self.code:
+        if self.group != "A" or not self.code:
             return f"https://{self.host}{self.path}"
         return f"https://{self.host}{self.path}?BoardMode=list&BOARD_CODE={self.code}&CURRENT_PAGE=1"
 
     def post_url(self, uid: str) -> str:
         if self.group == "B":
             return f"https://{self.host}{self.path}?admin_mode=read&no={uid}"
+        if self.group == "C":
+            return f"https://{self.host}{self.path}?viewMode=view&idx={uid}"
         return f"https://{self.host}{self.path}?BoardMode=view&UID={uid}"
 
 
 BOARDS: tuple[Board, ...] = (
-    Board("ei", "전자정보공과대학", "ei.kw.ac.kr", "/community/notice.php", "notice"),
-    Board("ee", "전자공학과", "ee.kw.ac.kr", "/HTML/department/undergrad_info.php", "bachelor"),
-    Board("elcomm", "전자통신공학과", "elcomm.kw.ac.kr", "/department/office_notice.php", "officenotice"),
-    Board("radiowave", "전자융합공학과", "radiowave.kw.ac.kr", "/community/s_notice.php", "notice"),
-    Board("electric", "전기공학과", "electric.kw.ac.kr", "/community/s_notice.php", "notice"),
-    Board("snme", "전자재료공학과", "snme.kw.ac.kr", "/college/college_notice.php", "college"),
-    Board("semicon", "반도체시스템공학부", "semicon.kw.ac.kr", "/HTML/community/notice.php", "notice"),
-    Board("law", "법학부", "law.kw.ac.kr", "/bulletin/notice.php", "notice"),  # 100 rows a page
-    # 취업정보·대외활동: the department's own second board, so the same name (a student's my_notices finds it)
-    Board("electricjob", "전기공학과", "electric.kw.ac.kr", "/autonomy_active/employment_field.php", "job"),
+    Board("ei", "전자정보공과대학", "ei.kw.ac.kr", "/community/notice.php", "notice", college="ei"),
+    Board("ee", "전자공학과", "ee.kw.ac.kr", "/HTML/department/undergrad_info.php", "bachelor", college="ei"),
+    Board("elcomm", "전자통신공학과", "elcomm.kw.ac.kr", "/department/office_notice.php", "officenotice", college="ei"),
+    Board("radiowave", "전자융합공학과", "radiowave.kw.ac.kr", "/community/s_notice.php", "notice", college="ei"),
+    Board("electric", "전기공학과", "electric.kw.ac.kr", "/community/s_notice.php", "notice", college="ei"),
+    Board("snme", "전자재료공학과", "snme.kw.ac.kr", "/college/college_notice.php", "college", college="ei"),
+    Board("semicon", "반도체시스템공학부", "semicon.kw.ac.kr", "/HTML/community/notice.php", "notice", college="ei"),
+    Board("law", "법학부", "law.kw.ac.kr", "/bulletin/notice.php", "notice", college="law"),  # 100 rows a page
+    # 취업정보·대외활동: the department's own second board; its notices keep the department (my_notices finds them)
+    Board("electricjob", "전기공학과 취업", "electric.kw.ac.kr", "/autonomy_active/employment_field.php", "job",
+          department="전기공학과", college="ei"),
     Board("career", "경력개발팀", "job.kw.ac.kr", "/community/notice.php", "", office=True),  # robots: Crawl-delay 10
     Board("startup", "창업지원단", "startup.kw.ac.kr", "/communication/notice.php", "notice", office=True),
-    Board("archi", "건축공학과", "archi.kw.ac.kr", "/community/notice.php", "note", server=SERVER_E2),
-    Board("chss", "인문사회과학대학", "chss.kw.ac.kr", "/notice/news.php", "notice", server=SERVER_E2),
-    Board("korean", "국어국문학과", "korean.kw.ac.kr", "/community/notice.php", "notice", server=SERVER_E2),
+    # archi.kw.ac.kr moved to E1's address (dig, 2026-12-01): grouped with E1 so that address gets one request a run
+    Board("archi", "건축공학과", "archi.kw.ac.kr", "/community/notice.php", "note", server=SERVER_E1, college="eng"),
+    Board("chss", "인문사회과학대학", "chss.kw.ac.kr", "/notice/news.php", "notice", server=SERVER_E2, college="chss"),
+    Board("korean", "국어국문학과", "korean.kw.ac.kr", "/community/notice.php", "notice", server=SERVER_E2, college="chss"),
     Board("english", "영어산업학과", "english.kw.ac.kr", "/new/bulletin/notice.php", "notice", "cp949",
-          server=SERVER_E2),
-    Board("psy", "산업심리학과", "psy.kw.ac.kr", "/community/notice.php", "notice", server=SERVER_E2),
-    Board("dnaci", "동북아문화산업학부", "dnaci.kw.ac.kr", "/notice/news.php", "notice", server=SERVER_E2),
-    Board("kwpa", "행정학과", "kwpa.kw.ac.kr", "/notice/faculty.php", "faculty", server=SERVER_E2),
-    Board("biz", "경영대학", "biz.kw.ac.kr", "/community/notice.php", "note", server=SERVER_E2),  # 65 pinned
+          server=SERVER_E2, college="chss"),
+    Board("psy", "산업심리학과", "psy.kw.ac.kr", "/community/notice.php", "notice", server=SERVER_E2, college="chss"),
+    Board("dnaci", "동북아문화산업학부", "dnaci.kw.ac.kr", "/notice/news.php", "notice", server=SERVER_E2, college="chss"),
+    Board("kwpa", "행정학과", "kwpa.kw.ac.kr", "/notice/faculty.php", "faculty", server=SERVER_E2, college="law"),
+    Board("biz", "경영대학", "biz.kw.ac.kr", "/community/notice.php", "note", server=SERVER_E2, college="biz"),  # 65 pinned
     Board("kwiie", "한국어교육센터", "kwiie.kw.ac.kr", "/community/notice.php", "notice", server=SERVER_E2, office=True),
     Board("humanrights", "인권센터", "humanrights.kw.ac.kr", "/community/notice.php", "notice", server=SERVER_E2,
           office=True),
     Board("oia", "국제처 유학생", "oia.kw.ac.kr", "/campus/notice.php", "note", server=SERVER_E2, office=True),
     Board("grad", "일반대학원", "grad.kw.ac.kr", "/notice/news.php", "notice", server=SERVER_E2, office=True),
-    Board("kwlife", "참빛인재대학", "kwlife.kw.ac.kr", "/notice/notice.php", "notice", server=SERVER_E3),
-    Board("kwlaw", "금융부동산법무학과", "kwlaw.kw.ac.kr", "/notice/notice.php", "notice", server=SERVER_E3),
-    Board("kwgame", "게임콘텐츠학과", "kwgame.kw.ac.kr", "/notice/notice.php", "notice", server=SERVER_E3),
-    Board("kwsports", "스포츠상담재활학과", "kwsports.kw.ac.kr", "/notice/notice.php", "notice", server=SERVER_E3),
-    Board("ingenium", "인제니움학부대학", "ingenium.kw.ac.kr", "/inform/notice.php", "notice", server=SERVER_E3),
-    Board("liberal", "자율전공학부", "liberal.kw.ac.kr", "/bulletin/notice.php", "notice", server=SERVER_E3),
+    Board("kwlife", "참빛인재대학", "kwlife.kw.ac.kr", "/notice/notice.php", "notice", server=SERVER_E3, college="kwlife"),
+    Board("kwlaw", "금융부동산법무학과", "kwlaw.kw.ac.kr", "/notice/notice.php", "notice", server=SERVER_E3, college="kwlife"),
+    Board("kwgame", "게임콘텐츠학과", "kwgame.kw.ac.kr", "/notice/notice.php", "notice", server=SERVER_E3, college="kwlife"),
+    Board("kwsports", "스포츠상담재활학과", "kwsports.kw.ac.kr", "/notice/notice.php", "notice", server=SERVER_E3, college="kwlife"),
+    Board("kwsee", "스마트전기전자학과", "kwsee.kw.ac.kr", "/notice/notice.php", "notice", server=SERVER_E3, college="kwlife"),
+    Board("ingenium", "인제니움학부대학", "ingenium.kw.ac.kr", "/inform/notice.php", "notice", server=SERVER_E3, college="ingenium"),
+    Board("liberal", "자율전공학부", "liberal.kw.ac.kr", "/bulletin/notice.php", "notice", server=SERVER_E3, college="ingenium"),
     Board("semi", "반도체특성화대학사업단", "semi.kw.ac.kr", "/communication/notice.php", "notice", server=SERVER_E3,
           office=True),
     Board("huss", "HUSS 사업단", "huss.kw.ac.kr", "/bulletin/notice.php", "notice", server=SERVER_E3, office=True),
     Board("inno", "대학혁신사업단", "inno.kw.ac.kr", "/bulletin/notice.php", "notice", server=SERVER_E3, office=True),
-    Board("chemng", "화학공학과", "chemng.kw.ac.kr", "/community/notice.php", "", server=SERVER_E4, group="B"),
-    Board("sports", "스포츠융합과학과", "sports.kw.ac.kr", "/community/notice.php", "", server=SERVER_E4, group="B"),
+    Board("chemng", "화학공학과", "chemng.kw.ac.kr", "/community/notice.php", "", server=SERVER_E4, group="B", college="eng"),
+    Board("sports", "스포츠융합과학과", "sports.kw.ac.kr", "/community/notice.php", "", server=SERVER_E4, group="B", college="natsci"),
+    Board("chem", "화학과", "chem.kw.ac.kr", "/board/department", "", server=SERVER_E5, group="C", college="natsci"),  # 학부 공지사항
 )
 
 _TITLE_HEADS = {"제목", "subject", "title"}
 _DATE_HEADS = {"등록일", "작성일", "날짜", "date"}
 _NUMBER_HEADS = {"no", "번호"}
-_TABLE = {"A": "table.board_table", "B": "table.board_list, table.board-list"}
+_TABLE = {"A": "table.board_table", "B": "table.board_list, table.board-list", "C": "table.list_tbl"}
+# A post page's body (extract.py reads it), by group
+BODY = {"A": ".view_con", "B": "td.view_td", "C": "#sb-view .memoWrap"}
 _POST = {"A": re.compile(r"[?&]UID=(\d{1,12})(?:&|$)"),
-         "B": re.compile(r"[?&]admin_mode=read&no=(\d{1,12})(?:&|$)")}
+         "B": re.compile(r"[?&]admin_mode=read&no=(\d{1,12})(?:&|$)"),
+         "C": re.compile(r"[?&]idx=(\d{1,12})(?:&|$)")}
 _DATE = re.compile(r"(\d{4}|\d{2})[-./](\d{1,2})[-./](\d{1,2})")
 
 
@@ -199,7 +222,7 @@ def parse_board(html: str, board: Board) -> list[NoticeSummary]:
         out.append(NoticeSummary(
             duid=DUID(uid), title=title, category_id=CategoryId(board.category_id),
             category_name=CategoryName(board.name), posted_date=posted, updated_date=posted,
-            department=board.name, source_url=SourceURL(board.post_url(uid)), attachments_present=False,
+            department=board.department, source_url=SourceURL(board.post_url(uid)), attachments_present=False,
             pinned=flagged or not number.replace(",", "").isdigit()))
     return out
 

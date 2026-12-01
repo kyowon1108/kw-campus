@@ -1,5 +1,6 @@
 """Department and college boards on the shared PHP board engines, one gate per server."""
 
+import re
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -32,6 +33,9 @@ BIZ_PAGE = (FIXTURES / "dept_biz_list.html").read_text()
 ENGLISH_RAW = (FIXTURES / "dept_english_list.html").read_bytes()
 CHEMNG_PAGE = (FIXTURES / "dept_chemng_list.html").read_text()
 SPORTS_PAGE = (FIXTURES / "dept_sports_list.html").read_text()
+# Saved from chem.kw.ac.kr/board/department (superboard) on 2026-12-01 (public page), cut down to three real
+# rows; the writer is 관리자.
+CHEM_PAGE = (FIXTURES / "dept_chem_list.html").read_text()
 NOW = datetime(2026, 11, 5, 3, 0, tzinfo=UTC)  # 12:00 KST
 BOARD = {b.key: b for b in deptboards.BOARDS}
 EE, LAW, BIZ, ENGLISH, CHEMNG, SPORTS = (BOARD[k] for k in ("ee", "law", "biz", "english", "chemng", "sports"))
@@ -180,6 +184,15 @@ def test_every_new_board_is_a_department_category():
     assert all(b.key.isascii() and b.key.isalpha() and b.key.islower() for b in deptboards.BOARDS)  # kw-mcp's post ids
 
 
+def test_the_request_budget_in_the_docstring_counts_the_boards_in_boards():
+    """The module docstring's budget table (E1 12 boards ...) is written by hand: it must match BOARDS."""
+    servers = {f"E{i}": getattr(deptboards, f"SERVER_E{i}") for i in range(1, 6)}
+    table = dict(re.findall(r"^  (E\d)\s+(\d+) boards?", deptboards.__doc__, re.MULTILINE))
+    assert set(table) == set(servers)
+    assert {e: int(n) for e, n in table.items()} == {
+        e: sum(b.server == server for b in deptboards.BOARDS) for e, server in servers.items()}
+
+
 # Saved from each board's list page on 2026-11-07 (public pages, the URL list_url asks for; job.kw.ac.kr
 # has no BOARD_CODE), cut down to a few real rows each; writers are 관리자 or masked by the sites.
 NEW_BOARDS = {  # key -> (pinned and normal rows as (uid, pinned, date), first title)
@@ -220,16 +233,54 @@ def test_the_boards_added_in_1_2_parse_with_the_a_group_reader():
         board = BOARD[key]
         rows = deptboards.parse_board((FIXTURES / f"dept_{key}_list.html").read_text(), board)
         assert [(r.duid, r.pinned, r.posted_date.isoformat()) for r in rows] == expected, key
-        assert rows[0].title == title and rows[0].department == board.name, key
+        assert rows[0].title == title and rows[0].department == board.department, key
         assert rows[0].category_id == board.category_id and rows[0].source_url == board.post_url(expected[0][0]), key
         assert board.post_url("7") == f"https://{board.host}{board.path}?BoardMode=view&UID=7"
         assert politeness.robots_allows(board.list_url), key
     assert BOARD["career"].list_url == "https://job.kw.ac.kr/community/notice.php"  # no BOARD_CODE: pages by ?tpage=
     assert BOARD["oia"].list_url == "https://oia.kw.ac.kr/campus/notice.php?BoardMode=list&BOARD_CODE=note&CURRENT_PAGE=1"
-    assert (BOARD["electricjob"].name, BOARD["electricjob"].category_id) == ("전기공학과", "dept-electricjob")
+    job = BOARD["electricjob"]  # its own label in the category list, 전기공학과's notices all the same
+    assert (job.name, job.department, job.category_id) == ("전기공학과 취업", "전기공학과", "dept-electricjob")
+    assert routing.CATEGORY_LABEL["dept-electricjob"] == "전기공학과 취업" and BOARD["ee"].department == "전자공학과"
     assert {b.server for b in (BOARD["semi"], BOARD["huss"], BOARD["inno"], BOARD["liberal"])} == {deptboards.SERVER_E3}
     assert {b.server for b in (BOARD["kwiie"], BOARD["humanrights"], BOARD["oia"], BOARD["grad"])} == {deptboards.SERVER_E2}
     assert {b.server for b in (BOARD["career"], BOARD["startup"], BOARD["electricjob"])} == {deptboards.SERVER_E1}
+
+
+def test_kwsee_reads_with_the_a_group_and_chem_with_the_superboard_reader():
+    # Saved from kwsee.kw.ac.kr/notice/notice.php on 2026-12-01 (public page; the writer is 교학팀).
+    kwsee, chem = BOARD["kwsee"], BOARD["chem"]
+    rows = deptboards.parse_board((FIXTURES / "dept_kwsee_list.html").read_text(), kwsee)
+    assert [(r.duid, r.pinned, r.posted_date.isoformat()) for r in rows] == [
+        ("1897", False, "2024-07-11"), ("1895", False, "2024-04-13"), ("1894", False, "2024-04-05")]
+    assert rows[0].title == "2024학년도 참빛인재대학 학습경험인정제 신청 안내" and rows[0].department == "스마트전기전자학과"
+    assert rows[0].source_url == "https://kwsee.kw.ac.kr/notice/notice.php?BoardMode=view&UID=1897"
+    assert kwsee.list_url == "https://kwsee.kw.ac.kr/notice/notice.php?BoardMode=list&BOARD_CODE=notice&CURRENT_PAGE=1"
+    assert kwsee.server == deptboards.SERVER_E3 and routing.topic_for(kwsee.category_id) == "kwlife"
+
+    rows = deptboards.parse_board(CHEM_PAGE, chem)  # table.list_tbl, 작성일 "24.02.12", links by idx
+    assert [(r.duid, r.pinned, r.posted_date.isoformat()) for r in rows] == [
+        ("18", False, "2024-02-12"), ("17", False, "2023-12-26"), ("16", False, "2023-10-06")]
+    assert rows[0].title == "외국계기업과 함께하는 위셋 글로벌 멘토링 참여자 모집 안내" and rows[0].department == "화학과"
+    assert rows[0].source_url == "https://chem.kw.ac.kr/board/department?viewMode=view&idx=18"
+    assert chem.list_url == "https://chem.kw.ac.kr/board/department" and rows[0].category_id == "dept-chem"
+    assert chem.server == deptboards.SERVER_E5 and routing.topic_for(chem.category_id) == "natsci"
+    assert politeness.robots_allows(kwsee.list_url) and politeness.robots_allows(chem.list_url)
+    assert deptboards.parse_board(CHEM_PAGE, EE) == [] and deptboards.parse_board(EE_PAGE, chem) == []
+
+
+def test_the_electric_job_board_stays_with_electric_engineering(aws, monkeypatch):
+    job = BOARD["electricjob"]
+    monkeypatch.setattr(deptboards, "BOARDS", (job,))
+    table = aws["public"]
+    deptboards.collect(NOW, table, fetch=page((FIXTURES / "dept_electricjob_list.html").read_text()))
+    assert {i["department"] for i in notices(table, "dept-electricjob").values()} == {"전기공학과"}
+    public_data.clear_cache()
+    row = public_data.get(table, "dept-electricjob-901")
+    assert (row["category"], row["department"]) == ("전기공학과 취업", "전기공학과")
+    assert public_data.resolve_category("전기공학과") == {"dept-electric", "dept-electricjob"}
+    assert public_data.resolve_category("전기공학과 취업") == {"dept-electricjob"}
+    assert public_data.valid_labels().count("전기공학과") == 1 and "전기공학과 취업" in public_data.valid_labels()
 
 
 def test_an_office_board_seeds_and_announces_in_its_own_channel(aws, monkeypatch):
@@ -309,19 +360,21 @@ def test_one_request_to_the_server_per_run_round_robin(aws, monkeypatch):
 def test_each_server_gets_one_request_a_run_and_its_own_round(aws):
     table, calls = aws["public"], []
 
-    b_group = {b.list_url for b in deptboards.BOARDS if b.group == "B"}
+    pages = {"A": EE_PAGE, "B": SPORTS_PAGE, "C": CHEM_PAGE}
+    group = {b.list_url: b.group for b in deptboards.BOARDS}
 
     def fake(url, encoding="utf-8", errors="strict"):
         calls.append(url)
-        return FetchResult(SPORTS_PAGE if url in b_group else EE_PAGE, None, 200)
+        return FetchResult(pages[group[url]], None, 200)
 
     rounds = {s: [b for b in deptboards.BOARDS if b.server == s] for s in dict.fromkeys(b.server for b in deptboards.BOARDS)}
     assert {s: len(r) for s, r in rounds.items()} == {  # the budget in deptboards' docstring
-        deptboards.SERVER_E1: 11, deptboards.SERVER_E2: 12, deptboards.SERVER_E3: 9, deptboards.SERVER_E4: 2}
+        deptboards.SERVER_E1: 12, deptboards.SERVER_E2: 11, deptboards.SERVER_E3: 10, deptboards.SERVER_E4: 2,
+        deptboards.SERVER_E5: 1}
     for run in range(8):
         out = deptboards.collect(NOW + timedelta(minutes=20 * run), table, fetch=fake)
         assert {s: r["status"] for s, r in out.items()} == dict.fromkeys(rounds, "ok")
-        assert len(calls) == 4 * (run + 1)  # one request to each server, never two to one
+        assert len(calls) == len(rounds) * (run + 1)  # one request to each server, never two to one
     for boards in rounds.values():  # least recently checked first: every board once per round
         urls = {b.list_url for b in boards}
         assert [u for u in calls if u in urls] == [boards[i % len(boards)].list_url for i in range(8)]
@@ -355,7 +408,7 @@ def test_a_block_cools_down_every_board_on_the_server(aws, monkeypatch):
 
 def test_department_posts_are_searchable_with_distinct_ids(aws):
     table = aws["public"]
-    deptboards.collect(NOW, table, fetch=page(EE_PAGE))  # ei (and archi, kwlife on E2, E3)
+    deptboards.collect(NOW, table, fetch=page(EE_PAGE))  # ei (and chss, kwlife on E2, E3)
     deptboards.collect(NOW + timedelta(minutes=20), table, fetch=page(EE_PAGE))  # ee, same UIDs
     public_data.clear_cache()
     ei = public_data.latest(table, "전자정보공과대학", 50)
@@ -366,9 +419,9 @@ def test_department_posts_are_searchable_with_distinct_ids(aws):
     assert public_data.get(table, "dept-ee-646")["department"] == "전자공학과"
     assert public_data.category_id("전정대") == "dept-ei" and public_data.category_id("인사대") == "dept-chss"
     assert {r["category"] for r in public_data.latest(table, "참빛", 50)} == {"참빛인재대학"}
-    assert public_data.get(table, "dept-archi-646")["department"] == "건축공학과"
+    assert public_data.get(table, "dept-chss-646")["department"] == "인문사회과학대학"
     counts = {c["category_id"]: c["count"] for c in public_data.categories(table)}
-    assert counts["dept-ei"] == counts["dept-ee"] == counts["dept-archi"] == 7 and counts["dept-semicon"] == 0
+    assert counts["dept-ei"] == counts["dept-ee"] == counts["dept-chss"] == 7 and counts["dept-semicon"] == 0
 
 
 def test_handler_runs_the_main_board_first_and_isolates_each_collector(aws, monkeypatch):
@@ -506,12 +559,14 @@ def test_one_servers_error_does_not_cost_the_others_their_turn(aws, monkeypatch)
         calls.append(url)
         if "ei.kw.ac.kr" in url:
             raise RuntimeError("throttled")
+        if "chem.kw.ac.kr" in url:
+            return FetchResult(CHEM_PAGE, None, 200)
         return FetchResult(EE_PAGE if "BoardMode=list" in url else SPORTS_PAGE, None, 200)
 
     out = deptboards.collect(NOW, aws["public"], fetch=fake)
     assert out[deptboards.SERVER_E1] == {"status": "error"}
     assert {s: r["status"] for s, r in out.items() if s != deptboards.SERVER_E1} == dict.fromkeys(
-        (deptboards.SERVER_E2, deptboards.SERVER_E3, deptboards.SERVER_E4), "ok")
+        (deptboards.SERVER_E2, deptboards.SERVER_E3, deptboards.SERVER_E4, deptboards.SERVER_E5), "ok")
 
 
 def test_the_gate_counts_from_each_request_not_the_runs_start(aws, monkeypatch):

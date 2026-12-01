@@ -261,10 +261,11 @@ def test_my_notices_keeps_the_students_own_department_and_college(env, monkeypat
 def test_the_extensions_college_table_agrees_with_kwcampus_routing():
     """One department-to-college table (kw_mcp.combined); kwcampus's boards and college routing check it."""
     college = {t.key: t.label for t in TOPICS}
-    for cid, label in CATEGORY_LABEL.items():
-        if not cid.startswith("dept-") or label in college.values():
+    for cid in public_data.DEPARTMENT_IDS:
+        department = public_data.DEPARTMENT_OF[cid]  # 전기공학과 취업's is 전기공학과
+        if department in college.values():
             continue  # a college's own board
-        assert bridge.COLLEGE_OF_DEPARTMENT.get(label) == college[COLLEGE_OF[cid.removeprefix("dept-")]], label
+        assert bridge.COLLEGE_OF_DEPARTMENT.get(department) == college[COLLEGE_OF[cid.removeprefix("dept-")]], cid
     for school in aicon.SCHOOLS:
         assert bridge.COLLEGE_OF_DEPARTMENT[school] == CATEGORY_LABEL["dept-aicon"]
 

@@ -49,6 +49,10 @@ DEPARTMENT_LIMIT = 200
 _NOT_WORD = re.compile(r"[\W_]+")
 
 DEPARTMENT_IDS = frozenset(cid for cid in CATEGORY_LABEL if cid.startswith("dept-"))
+# The department each department board's notices belong to: its label, but a department's second board
+# (전기공학과 취업) belongs to the department, so "전기공학과" finds both and the bridge picks both.
+DEPARTMENT_OF: dict[str, str] = {cid: CATEGORY_LABEL[cid] for cid in DEPARTMENT_IDS} | {
+    b.category_id: b.department for b in deptboards.BOARDS if not b.office}
 _SCHOLARSHIP = frozenset({"registration-scholarship"})
 _JOB = frozenset({"job"})
 # Common words people use for a category. "취업" is the 취업게시판's own label; "외부" still finds
@@ -118,7 +122,7 @@ def departments_of(value: str | None) -> frozenset[str]:
 def _resolve_one(v: str) -> frozenset[str] | None:
     if v in CATEGORY_LABEL:
         return frozenset({v})
-    by_label = frozenset(cid for cid, label in CATEGORY_LABEL.items() if label == v)
+    by_label = frozenset(cid for cid, label in CATEGORY_LABEL.items() if v in (label, DEPARTMENT_OF.get(cid)))
     if by_label:
         return by_label
     if v.casefold() in _ALIASES or v in _ALIASES:

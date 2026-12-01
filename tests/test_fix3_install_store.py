@@ -27,7 +27,7 @@ from test_install import client, key, ship, static  # noqa: F401
 
 from kwcampus import campus, deptboards, discord, politeness, wixfeeds, wwwboards
 from kwcampus.bridge import signing, store
-from kwcampus.config import DELIVERY_TTL, NOTICE_TTL, WWW_DAILY_CAP
+from kwcampus.config import BODY_DAILY_EXTRA, DELIVERY_TTL, NOTICE_TTL, WWW_DAILY_CAP
 
 ROOT = Path(__file__).resolve().parents[1]
 BUILD_LAMBDA = ROOT / "scripts" / "build_lambda.sh"
@@ -104,8 +104,8 @@ def test_privacy_periods_and_collector_facts_come_from_the_code(client):  # noqa
     # the collector paragraph: hosts, schedule, caps, region, opt-out
     collector = page.split("<b>수집하는 곳과 방식</b>")[1].split("</p>")[0]
     for needed in ("www.kw.ac.kr", "aicon.kw.ac.kr", "*.kw.ac.kr", *(f.host for f in wixfeeds.FEEDS),
-                   "평일 09:00~18:40에 20분마다와 21:00", "서울", f"학교 홈페이지 {WWW_DAILY_CAP}번",
-                   f"서버마다 {deptboards.DAILY_CAP}번", f"호스트마다 {wixfeeds.DAILY_CAP}번", "보호책임자 이메일"):
+                   "평일 09:00~18:40에 20분마다와 21:00", "서울", f"학교 홈페이지 {WWW_DAILY_CAP + BODY_DAILY_EXTRA['www']}번",
+                   f"서버마다 {deptboards.DAILY_CAP + BODY_DAILY_EXTRA['dept']}번", f"호스트마다 {wixfeeds.DAILY_CAP}번", "보호책임자 이메일"):
         assert needed in collector, needed
     # one request per server and run, except www's second one (job board or FAQ after the main board,
     # cafeteria then calendar at 07:30), always after the gate's full gap
@@ -227,3 +227,54 @@ def test_build_lambda_takes_knowledge_and_rules_from_a_data_release(tmp_path):
     (tree / "src" / "kw_mcp" / "service.py").write_bytes(b"def f():\n    return 2\n")
     done = _check(release, tree, data)
     assert done.returncode == 1 and "kw_mcp/service.py" in done.stderr  # code still needs a release
+
+
+# --- build_lambda.sh bundles `git archive HEAD`: it refuses uncommitted kwcampus code ---------------
+
+def _clean_guard() -> str:
+    return re.search(r"^git diff --quiet HEAD -- src/kwcampus.*?exit 1; }$", BUILD_LAMBDA.read_text(),
+                     re.DOTALL | re.MULTILINE).group(0)
+
+
+def _git(repo: Path, *args: str) -> None:
+    subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, timeout=30)
+
+
+def test_build_lambda_refuses_uncommitted_or_untracked_kwcampus_files(tmp_path):
+    repo = tmp_path / "repo"
+    (repo / "src" / "kwcampus").mkdir(parents=True)
+    (repo / "src" / "kwcampus" / "a.py").write_text("A = 1\n")
+    (repo / ".gitignore").write_text("*.pyc\n")
+    (repo / "README").write_text("x\n")
+    _git(repo, "init", "-q")
+    _git(repo, "add", ".")
+    _git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init")
+
+    def guard() -> subprocess.CompletedProcess:
+        return subprocess.run(["bash", "-c", f"set -euo pipefail\n{_clean_guard()}\necho built"], cwd=repo,
+                              capture_output=True, text=True, timeout=30, check=False)
+
+    assert guard().stdout.strip() == "built"
+    (repo / "README").write_text("y\n")  # outside src/kwcampus: not bundled, not checked
+    (repo / "src" / "kwcampus" / "a.pyc").write_bytes(b"\0")  # ignored
+    assert guard().stdout.strip() == "built"
+
+    (repo / "src" / "kwcampus" / "a.py").write_text("A = 2\n")  # modified, unstaged
+    done = guard()
+    assert done.returncode == 1 and "commit src/kwcampus first" in done.stderr and "built" not in done.stdout
+    _git(repo, "add", "src/kwcampus/a.py")  # staged but not committed
+    assert guard().returncode == 1
+    _git(repo, "checkout", "HEAD", "--", "src/kwcampus/a.py")
+
+    (repo / "src" / "kwcampus" / "new.py").write_text("N = 1\n")  # untracked
+    done = guard()
+    assert done.returncode == 1 and "commit src/kwcampus first" in done.stderr
+
+
+def test_build_lambda_checks_the_tree_before_any_build_work_and_the_new_modules_after():
+    script = BUILD_LAMBDA.read_text()
+    guard = script.index("git diff --quiet HEAD -- src/kwcampus")
+    assert guard < script.index("uv run") < script.index('rm -rf "$TMP" && mkdir -p "$TMP/lambda"')
+    check_list = script[script.index("for f in run.sh"):script.index('the bundle lacks $f')]
+    for module in ("kwcampus/opsalarm.py", "kwcampus/embeds.py", "kwcampus/bridge/requestlog.py"):
+        assert module in check_list

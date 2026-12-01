@@ -209,6 +209,22 @@ def test_my_notices_reads_my_boards_before_the_limit(env, monkeypatch):
     assert "단과대(정책법학대학) 게시판은 아직 모으지 않아" in scope["note"]
 
 
+def test_my_notices_reads_my_departments_second_board(env, monkeypatch):
+    # 전기공학과 취업 is its own category, but its posts are 전기공학과's: the bridge reads that board too.
+    c, _, token = _connected(env)
+    monkeypatch.setattr(bridge, "_now", lambda: datetime(2026, 11, 6, 9, 0, tzinfo=KST))
+    pub = env["public"]
+    put(pub, "dept-electric", 900, "전기공학과 학과 공지", "dept-electric", "2026-11-03", department="전기공학과")
+    put(pub, "dept-electricjob", 901, "2026 취업박람회 개최 안내", "dept-electricjob", "2026-11-04",
+        department="전기공학과")
+    put(pub, "dept-ee", 646, "전자공학과 공지", "dept-ee", "2026-11-04", department="전자공학과")
+    public_data.clear_cache()
+    env["answers"]["department"] = {"result": "전기공학과"}
+    out = tool(c, token, "my_notices")["structuredContent"]
+    assert {(n["post_id"], n["category"]) for n in out["department"]} == {
+        ("dept-electric-900", "전기공학과"), ("dept-electricjob-901", "전기공학과 취업")}
+
+
 def test_my_notices_says_how_far_back_a_full_answer_reached(env, monkeypatch):
     c, _, token = _connected(env)
     monkeypatch.setattr(bridge, "_now", lambda: datetime(2026, 11, 6, 9, 0, tzinfo=KST))

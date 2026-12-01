@@ -5,9 +5,10 @@
   changed, addressed to the channel the notice was posted to (its old category's channel). The
   main board and the job board have a 수정일; department boards and the aicon widget only carry
   their 등록일 there, so it changes only when a post is reused.
-  - quiet (fix the message, no "수정됨" note): only the category moved, or our own redaction changed
-    the title: norm_v differs, the site's 수정일 stayed the same, and today's rules explain the new
-    title. They do when they turn the old title into the new one, or when the new one is the old one
+  - quiet (fix the message, no "수정됨" note): the title stayed the same (only the 수정일 or the category
+    moved: boards bump the 수정일 for a typo or an attachment, 46 of 62 notes in November 2026 were that),
+    or our own redaction changed the title: norm_v differs, the site's 수정일 stayed the same, and today's
+    rules explain the new title. They do when they turn the old title into the new one, or when the new one is the old one
     with some name masks undone (older rules masked a word that was no name, "(최종본)"): the rest
     of the title must be the same, and each undone mask one 2-4 syllable Hangul word.
     An item stored before norm_v existed gets it on its first school edit, which therefore still
@@ -17,9 +18,14 @@
 - any other MODIFY that moved the notice's ttl (pinned or department changed) → "keep": the sender
   moves the delivery record's ttl along, without calling Discord.
 A notice taken down by hand (removed=true, scripts/collector_admin.py takedown) gets no job at all.
-The facts extract.py writes onto a notice (extracted, body_hash, ...) change nothing the message shows
-and move no ttl, so that MODIFY makes no job either. D-day reminders come from reminders.py, which
-sends its "remind" jobs to the same queue with send_jobs.
+- the facts extract.py writes onto a notice (extracted), usually minutes after the post → a quiet "edit"
+  with changed ["extracted"] that fills them into the message, only when what the message shows of them
+  (embeds.shown_facts: 대상, 신청, 마감) changed and the notice is at most 14 days old (the sender checks the
+  message's own age too). Seed rows and old pinned posts (never announced) get none. The sender writes
+  only kw-delivery, never this table, so no edit makes another stream record. The rest of a read (body_hash,
+  the read record, a re-read with the same facts) moves no ttl and makes no job.
+D-day reminders and the "close" jobs (a deadline passed) come from reminders.py, which sends them to the
+same queue with send_jobs.
 While the /kw/collector/notify switch is off nothing reaches Discord: only "keep" jobs go out (for
 every MODIFY that moved the ttl), so the delivery records still follow their notices.
 """
@@ -35,6 +41,8 @@ from boto3.dynamodb.types import TypeDeserializer
 
 from kwcampus import params, smallboards
 from kwcampus.config import DISCORD_QUEUE_URL, KST, NOTIFY_ENABLED_PARAM, PINNED_MAX_AGE
+from kwcampus.embeds import FILL_WINDOW, shown_facts
+from kwcampus.extract import next_application
 from kwcampus.kwnotice.redaction import NAME, redact_text
 from kwcampus.obs import log, metrics
 from kwcampus.routing import channel_for
@@ -43,7 +51,9 @@ _deserializer = TypeDeserializer()
 # What a posted message shows and so may need fixing. Department or pinned changes also rewrite
 # the item (and move its ttl), but the message doesn't show them.
 EDIT_FIELDS = ("title", "updated_date", "category_id")
-SCHOOL_FIELDS = ("title", "updated_date")  # changes the school made that readers hear about
+# The change readers hear about: a new title. A 수정일 alone (a typo, a swapped attachment) fixes the message
+# quietly; so does a category move.
+SCHOOL_FIELDS = ("title",)
 REPOST_JUMP = timedelta(days=30)
 SEND_TRIES = 3
 _MASK = re.compile(r"\[REDACTED_[A-Z_]+\]")
@@ -155,6 +165,26 @@ def _our_redaction(old: dict, new: dict) -> bool:
             and _explained_by_masks(str(old.get("title") or ""), str(new.get("title") or "")))
 
 
+def _fill_job(key: dict, old: dict, new: dict, channel: str, today: date) -> dict | None:
+    """extract.py read the page after the post: show what it found in the message, quietly (no note, no
+    ping, no amber). Only when what the message shows of the facts changed, within FILL_WINDOW of the notice's
+    latest date (or at any age when all its 신청마감 had passed and one is ahead again, extended or reopened:
+    a "마감됨" message must lose its grey), and never for a notice that was not announced."""
+    if new.get("seed") or _is_old_pinned(new, today):
+        return None
+    latest = _latest(new)
+    before = old.get("extracted")
+    closed_before = (isinstance(before, dict) and next_application(before, today) is None
+                     and any(d.get("kind") == "신청마감" for d in before.get("deadlines") or []))
+    reopened = closed_before and next_application(new.get("extracted"), today) is not None
+    if not reopened and (latest is None or today - latest > FILL_WINDOW):
+        return None
+    if shown_facts(old, today) == shown_facts(new, today):
+        return None
+    return {"action": "edit", "key": key, "channel": channel_for(str(old.get("category_id", ""))) or channel,
+            "changed": ["extracted"], "quiet": True}
+
+
 def _keep_job(key: dict, old: dict, new: dict, channel: str) -> dict | None:
     """The notice's ttl moved (store.upsert moves it on every change) with nothing the message shows
     (pinned, department), or while notifications are off: the delivery record's ttl must move too, or
@@ -183,7 +213,8 @@ def jobs_for(records: list[dict], today: date, notify: bool = True) -> list[dict
             jobs.append({"action": "post", "key": key, "channel": channel})
         elif record["eventName"] == "MODIFY":
             old = _image(record, "OldImage")
-            if job := (_edit_job(key, old, new, channel) if notify else None) or _keep_job(key, old, new, channel):
+            job = (_edit_job(key, old, new, channel) or _fill_job(key, old, new, channel, today)) if notify else None
+            if job := job or _keep_job(key, old, new, channel):
                 jobs.append(job)
     return jobs
 

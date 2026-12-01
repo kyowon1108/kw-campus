@@ -295,7 +295,7 @@ def test_reader_deadline_is_the_next_application_deadline():
 
 # --- one run -----------------------------------------------------------------------------------
 
-def test_a_page_run_reads_the_page_and_stores_checked_facts_without_any_discord_job(aws, capsys):
+def test_a_page_run_reads_the_page_and_stores_checked_facts_with_one_quiet_fill_in_job(aws, capsys):
     table = aws["public"]
     keys(aws)
     store.upsert(table, notice("kw-notice", 1001, "registration-scholarship", WWW_URL))
@@ -323,8 +323,11 @@ def test_a_page_run_reads_the_page_and_stores_checked_facts_without_any_discord_
     printed = capsys.readouterr().out
     assert "ExtractOk" in printed and CLAUDE_KEY not in printed and "홍길동" not in printed
 
-    # the write is no edit: nothing the message shows, no ttl move, so no Discord job even with notify on
-    assert dispatcher.jobs_for([modify(before, after)], date(2026, 11, 7), notify=True) == []
+    # the facts are filled into the posted message: one quiet edit (no note, no ping), never with notify off
+    assert dispatcher.jobs_for([modify(before, after)], date(2026, 11, 7), notify=True) == [
+        {"action": "edit", "key": {"PK": "SRC#kw-notice", "SK": "N#1001"}, "channel": "scholarship",
+         "changed": ["extracted"], "quiet": True}]
+    assert dispatcher.jobs_for([modify(before, after)], date(2026, 11, 7), notify=False) == []
 
     # the same page again (a retitle that left the body as it was): no model call
     store.queue_body(table, after)
@@ -340,18 +343,42 @@ def test_one_page_per_server_a_run_and_only_from_the_days_spare_requests(aws):
     for n in (1001, 1002):
         store.upsert(table, notice("kw-notice", n, "academic", WWW_URL.replace("1001", str(n)), when=WEEKDAY))
     store.upsert(table, notice("dept-ee", 646, "dept-ee", EE_URL, when=WEEKDAY))
-    # Thursday 10:10: E1 already answered 6 list requests; with 27 list runs left its cap of 32 has none to spare
-    table.put_item(Item={"PK": "ORIGIN#61.111.8.4", "SK": "STATE", "day": "2026-11-05", "day_count": 6})
-    table.put_item(Item={"PK": "ORIGIN#www.kw.ac.kr", "SK": "STATE", "day": "2026-11-05", "day_count": 3})
+    # Thursday 10:10: E1's page reads used their 16 today (its list requests have their own 32); www's list
+    # runs took all 44 of theirs, its page reads 3 of their 40
+    table.put_item(Item={"PK": "ORIGIN#61.111.8.4", "SK": "STATE", "day": "2026-11-05", "day_count": 6,
+                         "body_day": "2026-11-05", "body_day_count": 16})
+    table.put_item(Item={"PK": "ORIGIN#www.kw.ac.kr", "SK": "STATE", "day": "2026-11-05", "day_count": 44,
+                         "body_day": "2026-11-05", "body_day_count": 3})
     calls = []
     pages = {**PAGES, WWW_URL.replace("1001", "1002"): WWW_PAGE}
     out = extract.collect(WEEKDAY, table, fetch=fetcher(calls, pages), anthropic_client=FakeClaude())
     assert out == {"status": "ok", "extracted": 1, "no_spare": 1}
     assert calls == [WWW_URL]  # one www page a run: the other one waits
     assert len(queue(table)) == 2
-    # 30 s later www still has spare requests (44 - 4 - (27 + 5 + 1)), but its minute is not over
+    state = politeness.state(table, "www.kw.ac.kr")
+    assert (int(state["day_count"]), int(state["body_day_count"])) == (44, 4)  # the page counted in its own pool
+    # 30 s later www still has spare requests (40 - 4), but its minute is not over
     out = extract.collect(WEEKDAY + timedelta(seconds=30), table, fetch=fetcher(calls, pages), anthropic_client=FakeClaude())
     assert out["gate"] == 1 and calls == [WWW_URL]
+
+
+def test_body_pools_by_server_and_the_shared_spare_where_there_is_none(aws):
+    from kwcampus import aicon, config, deptboards, rulewatch, smallboards
+
+    www, ee = extract.page_for_host("www.kw.ac.kr"), extract.page_for_host("ee.kw.ac.kr")
+    assert (www.body_cap, www.read_cap, www.pool) == (config.BODY_DAILY_EXTRA["www"], 40, "body")
+    assert all(extract.page_for_host(b.host).body_cap == 16 for b in deptboards.BOARDS)
+    assert extract.page_for_host(aicon.HOST).body_cap == 16 and ee.read_cap == 16
+    alumni = extract.page_for_host(smallboards.ALUMNI.host)
+    assert (alumni.body_cap, alumni.read_cap, alumni.pool) == (0, smallboards.ALUMNI.daily_cap, None)
+    table = aws["public"]
+    # Thursday 10:10, 27 list runs to come: www's list requests 3 so far, its page reads 5
+    table.put_item(Item={"PK": "ORIGIN#www.kw.ac.kr", "SK": "STATE", "day": "2026-11-05", "day_count": 3,
+                         "body_day": "2026-11-05", "body_day_count": 5})
+    assert extract.spare(table, www, WEEKDAY) == 40 - 5
+    # rulewatch's www page has no body pool: the daily cap after the list runs' share, as before
+    assert rulewatch._WWW.body_cap == 0 and extract.spare(table, rulewatch._WWW, WEEKDAY) == 44 - 3 - (27 + 5 + 1)
+    assert extract.spare(table, www, WEEKDAY + timedelta(days=1)) == 40  # a new KST day: the whole pool
 
 
 def test_the_daily_cap_and_failing_pages(aws, capsys):
@@ -623,7 +650,7 @@ def test_backfill_picks_unread_notices_dry_runs_and_reads_images_and_files(aws):
     plan = admin.backfill_plan(table, rows, NOW)
     assert plan["candidates"] == 3 and plan["by_server"] == {"61.111.8.4": 1, "www.kw.ac.kr": 2}
     assert plan["why"] == {"no_facts": 3} and plan["requests_at_most"] == {"61.111.8.4": 9, "www.kw.ac.kr": 18}
-    assert plan["spare_today"]["www.kw.ac.kr"] == 43  # Saturday: all of the cap but the FAQ's turn
+    assert plan["spare_today"]["www.kw.ac.kr"] == 40  # all of www's body pool: nothing read today
 
     log, slept, clock = [], [], [NOW]
     pages = {WWW_URL: ("짧은 본문", [b"png-1", b"png-2"], [("안내문.pdf", "신청기간: 2026.11.10 ~ 11.18 문의 홍길동 010-1111-2222"),
@@ -646,7 +673,7 @@ def test_backfill_picks_unread_notices_dry_runs_and_reads_images_and_files(aws):
     assert (WWW_URL, None, True) in log and (WWW_URL, 1, False) in log and (WWW_URL, 2, False) not in log
     www = item(table, {"PK": "SRC#kw-notice", "SK": "N#1001"})
     assert www["extracted"]["sources_used"] == ["body", "images", "attachments"]
-    # a backfill write is no notice edit: no Discord job, notifications on or off
+    # a backfill of a notice posted more than 14 days ago: no fill-in, so no Discord job
     assert dispatcher.jobs_for([modify(before, www)], date(2026, 11, 7), notify=True) == []
     assert {k for k in www if k not in before} == {"extracted", "extract_v", "extracted_at", "model", "body_hash", "read",
                                                    "body_hash_by"}
@@ -662,7 +689,7 @@ def test_backfill_picks_unread_notices_dry_runs_and_reads_images_and_files(aws):
     assert "홍길동" not in blocks[-1]["text"]
     assert spend.calls and all(c == (25.0, "notice-backfill") for c in spend.calls)
     # requests to one server went out a minute apart through the collectors' gate
-    assert slept and politeness.state(table, "www.kw.ac.kr")["day_count"] == 5  # 2 pages, 2 images, 1 file
+    assert slept and politeness.state(table, "www.kw.ac.kr")["body_day_count"] == 5  # 2 pages, 2 images, 1 file
     # stop and run again: nothing left to pick
     assert admin.backfill_candidates(table, None, NOW) == []
 
@@ -703,14 +730,14 @@ def test_backfill_gate_waits_its_turn_and_refuses_what_the_collectors_would_not_
     assert slept and 60 <= sum(slept) <= 62
     with pytest.raises(Refused):
         asyncio.run(gate.before("https://static.wixstatic.com/x.png"))
-    table.put_item(Item={"PK": "ORIGIN#61.111.8.4", "SK": "STATE", "day": "2026-11-07", "day_count": 32})
+    table.put_item(Item={"PK": "ORIGIN#61.111.8.4", "SK": "STATE", "body_day": "2026-11-07", "body_day_count": 16})
     with pytest.raises(Refused):
         asyncio.run(gate.before(EE_URL))
 
 
 def test_backfill_extra_today_only_when_no_list_run_is_left(aws):
-    """--extra-today lifts our own daily cap, but only while the collectors need nothing more from the
-    server today: they check the plain cap, so a weekday-morning extra would cost them their runs."""
+    """--extra-today lifts the page-read cap (the body pool), but only while no list run is left today: the
+    page runs check the plain cap, so a weekday-morning extra would cost them their reads."""
     from kw_mcp.notices import Refused
 
     table = aws["public"]
@@ -720,14 +747,15 @@ def test_backfill_extra_today_only_when_no_list_run_is_left(aws):
 
     saturday = datetime(2026, 11, 7, 10, tzinfo=UTC)  # 19:00 KST, a weekend: no list runs
     monday = datetime(2026, 11, 9, 1, tzinfo=UTC)  # 10:00 KST, list runs still to come
-    table.put_item(Item={"PK": "ORIGIN#61.111.8.4", "SK": "STATE", "day": "2026-11-07", "day_count": 32})
+    table.put_item(Item={"PK": "ORIGIN#61.111.8.4", "SK": "STATE", "body_day": "2026-11-07", "body_day_count": 16})
     asyncio.run(admin.PoliteGate(table, lambda: saturday, sleep, refused=Refused, extra_today=5).before(EE_URL))
     item = table.get_item(Key={"PK": "ORIGIN#61.111.8.4", "SK": "STATE"})["Item"]
-    assert int(item["day_count"]) == 33 and int(item["next_at"]) == int((saturday + timedelta(seconds=60)).timestamp())
-    with pytest.raises(Refused):  # the extra is spent: the plain cap 32 + 5 is reached
-        table.put_item(Item={**item, "day_count": 37, "next_at": 0})
+    assert int(item["body_day_count"]) == 17 and int(item["next_at"]) == int((saturday + timedelta(seconds=60)).timestamp())
+    assert "day_count" not in item  # never the list requests' count
+    with pytest.raises(Refused):  # the extra is spent: the plain cap 16 + 5 is reached
+        table.put_item(Item={**item, "body_day_count": 21, "next_at": 0})
         asyncio.run(admin.PoliteGate(table, lambda: saturday, sleep, refused=Refused, extra_today=5).before(EE_URL))
-    table.put_item(Item={"PK": "ORIGIN#61.111.8.4", "SK": "STATE", "day": "2026-11-09", "day_count": 32})
+    table.put_item(Item={"PK": "ORIGIN#61.111.8.4", "SK": "STATE", "body_day": "2026-11-09", "body_day_count": 16})
     with pytest.raises(Refused):
         asyncio.run(admin.PoliteGate(table, lambda: monday, sleep, refused=Refused, extra_today=5).before(EE_URL))
 
@@ -834,7 +862,8 @@ def test_a_poster_only_notice_gets_its_facts_from_the_poster_through_openai(aws,
                      "image_url": "data:image/png;base64," + base64.b64encode(PNG).decode()}
     assert text["type"] == "input_text" and "본문:" in text["text"]
     state = politeness.state(table, "www.kw.ac.kr")
-    assert int(state["day_count"]) == 2 and 3 <= sum(slept) <= 5  # page, poster ASSET_GAP_S later
+    assert int(state["body_day_count"]) == 2 and 3 <= sum(slept) <= 5  # page, poster ASSET_GAP_S later
+    assert "day_count" not in state  # page reads never touch the list requests' count
     assert int(state["next_at"]) >= int(clock[0].timestamp()) + 60  # the list runs' minute is back
 
 
@@ -853,7 +882,7 @@ def test_an_attachment_only_deadline_is_read_and_roster_files_are_not(aws, capsy
     assert stored["extracted"]["sources_used"] == ["body", "attachments"]
     sent = claude.calls[0]["messages"][0]["content"][-1]["text"]
     assert "[첨부: 모집 안내.pdf]" in sent and "11월 18일" in sent and "010-1111-2222" not in sent and "홍길동" not in sent
-    assert int(politeness.state(table, "61.111.8.4")["day_count"]) == 2  # page and file, both counted
+    assert int(politeness.state(table, "61.111.8.4")["body_day_count"]) == 2  # page and file, both counted
 
 
 def test_a_title_that_may_name_people_sends_no_images_or_files(aws):
@@ -866,7 +895,7 @@ def test_a_title_that_may_name_people_sends_no_images_or_files(aws):
     assert out == {"status": "ok", "extracted": 1} and log == [(None, False)]  # its list, from memory: no request
     assert [b["type"] for b in claude.calls[0]["messages"][0]["content"]] == ["text"]
     state = politeness.state(table, "61.111.8.4")
-    assert int(state["day_count"]) == 1 and int(state["next_at"]) == int(NOW.timestamp()) + 60  # the usual minute
+    assert int(state["body_day_count"]) == 1 and int(state["next_at"]) == int(NOW.timestamp()) + 60  # the usual minute
     read = item(table, {"PK": "SRC#dept-ee", "SK": "N#646"})["read"]
     assert read["status"] == "privacy_skip" and "retry_at" not in read and not queue(table)  # final, not retried
     assert read["images"] == {"found": 1, "read": 0, "skipped": {"privacy": 1}}
@@ -877,8 +906,8 @@ def test_without_spare_requests_for_every_image_and_file_the_body_goes_alone(aws
     table = aws["public"]
     keys(aws)
     store.upsert(table, notice("kw-notice", 1001, "academic", WWW_URL, when=WEEKDAY))
-    # Thursday 10:10: 44 - 5 - (27 + 5 + 1) = 6 to spare; the page takes one, the notice wants 6 more
-    table.put_item(Item={"PK": "ORIGIN#www.kw.ac.kr", "SK": "STATE", "day": "2026-11-05", "day_count": 5})
+    # Thursday 10:10: www's page reads have 40 - 34 = 6 left; the page takes one, the notice wants 6 more
+    table.put_item(Item={"PK": "ORIGIN#www.kw.ac.kr", "SK": "STATE", "body_day": "2026-11-05", "body_day_count": 34})
     log, claude = [], FakeClaude()
     read = page_reader(log, pictures=[PNG] * 5, files=[("안내.pdf", "x"), ("양식.hwp", "y")])
     out = extract.collect(WEEKDAY, table, fetch=fetcher([]), anthropic_client=claude, read=read)
@@ -890,7 +919,7 @@ def test_without_spare_requests_for_every_image_and_file_the_body_goes_alone(aws
     assert stored["read"]["images"]["skipped"] == {"budget": 4, "cap": 1}
     [row] = queue(table)
     assert int(row["reads"]) == 1 and int(row["not_before"]) == stored["read"]["retry_at"]
-    assert int(politeness.state(table, "www.kw.ac.kr")["day_count"]) == 6
+    assert int(politeness.state(table, "www.kw.ac.kr")["body_day_count"]) == 35
     assert "ExtractAssetsSkipped" in capsys.readouterr().out
 
 
@@ -910,8 +939,9 @@ def test_asset_requests_stop_at_the_notice_budget_and_the_daily_spare(aws):
     assert 3 <= sum(slept) <= 5 and gate.origins == {"61.111.8.4"}
     gate.rest()
     assert int(politeness.state(table, "61.111.8.4")["next_at"]) == int(clock[0].timestamp()) + 60
-    table.put_item(Item={"PK": "ORIGIN#61.111.8.4", "SK": "STATE", "day": "2026-11-07", "day_count": 32})
-    with pytest.raises(Refused):  # no spare left: never borrowed from the list runs
+    table.put_item(Item={"PK": "ORIGIN#61.111.8.4", "SK": "STATE", "day": "2026-11-07", "day_count": 0,
+                         "body_day": "2026-11-07", "body_day_count": 16})
+    with pytest.raises(Refused):  # the body pool is spent: never borrowed from the list requests' cap
         asyncio.run(notice_assets.PoliteGate(table, lambda: clock[0], sleep, refused=Refused).before(EE_URL))
 
 
@@ -999,9 +1029,9 @@ def test_with_openai_chosen_a_failing_key_falls_back_to_claude_only_if_its_key_i
     assert capsys.readouterr().out.count('"ExtractAuthFail": 1') == 1  # OpenAI's; no Claude key is no failure
 
 
-def test_the_privacy_page_names_openai_for_the_summaries():
+def test_the_privacy_page_names_claude_then_openai_for_the_summaries():
     from kwcampus.bridge import install
 
     page = install.privacy_page()
-    assert "OpenAI의 API로 만들고" in page and "Anthropic의 Claude API" in page
+    assert "Anthropic의 Claude API로 만들고" in page and "OpenAI의 API" in page
     assert "본문만 보내고 이미지와 첨부는 보내지 않습니다" in page and f"{politeness.ASSET_GAP_S}초" in page

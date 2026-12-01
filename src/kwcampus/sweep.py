@@ -1,9 +1,9 @@
 """The sweep: a nightly safety net that reads again, a little at a time, older notices with no finished read.
 
 It runs in its own phase of the collector Lambda (event {"phase": "sweep"}, infra SWEEP_SCHEDULE: every night,
-weekends too, from 22:00 KST, after the day's last list run at 21:00). By then no list run is left today, so a
-server's spare (extract.spare) is the day's leftover. A weekday leaves little on the department servers (31 of
-their 32 requests go to list runs) and on www; the weekends and 총동문회's server leave plenty. The global kill
+weekends too, from 22:00 KST, after the day's last list run at 21:00). A server's spare (extract.spare) is what
+its page reads have left today: the body pool (config.BODY_DAILY_EXTRA: www 40, a department server 16) after
+the day's page runs, or on 총동문회's server the daily cap's leftover after its list checks. The global kill
 switch (/kw/collector/enabled) and its own (SWITCH_PARAM: on when missing or "true", "1", "on"; any other value
 stops it) must both allow it.
 
@@ -22,7 +22,8 @@ From the sources walked:
    `read`, no facts) and with no queued text seed_no_text or no_text. A 총학생회 post read before keeps its record.
 2. The newest candidate of each server is read, one a server and run, through the same code, gates, gaps and
    asset rules as a queued page (extract.read_page, notice_assets.page_run), only from the server's spare above
-   a margin (notice_assets.margin: a tenth of its cap, at least 1), on every server an image or file is on.
+   a margin (notice_assets.margin: a tenth of its page-read cap, at least 1), on every server an image or file
+   is on.
    No page is fetched while no model provider key is there, nor (for a notice without facts) while the sweep has
    no model call left.
 3. The model is asked only for what the stored facts lack: no facts, a source they didn't use, or a changed
@@ -284,7 +285,8 @@ def _one(table, item: dict, clock, today: str, cap: int, asks: dict, providers: 
         return "no_spare"
     short = left > 1 and not name_risk(str(notice.get("category_id") or ""), str(notice.get("title") or ""))
     gap = timedelta(seconds=max(politeness.ASSET_GAP_S, politeness.crawl_delay(url))) if short else None
-    if not politeness.acquire(table, page.origin, clock(), daily_cap=page.daily_cap, interval=gap).granted:
+    if not politeness.acquire(table, page.origin, clock(), daily_cap=page.read_cap, interval=gap,
+                              pool=page.pool).granted:
         return "gate"
     try:
         if not _begin(table, notice, clock()):  # counted and told to wait before the request: a crash still counts

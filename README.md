@@ -95,7 +95,7 @@ KLAS에 로그인하는 곳은 학생 PC뿐입니다. 서버가 KLAS에 직접 �
 - 공지(`kw-public`): 가린 제목, 분류, 부서, 날짜, 링크, 뽑은 내용. 마지막으로 바뀐 날부터 120일 뒤 자동으로 지웁니다.
 - 이름이 들어갈 수 있는 제목(명단·수상·합격·부고 등)은 Discord에 제목 없이 링크만 올립니다.
 
-공지 요약은 OpenAI API(일부는 Anthropic Claude API)로 만들고, 보내기 전에 본문과 첨부 글의 연락처·학번·사람 이름을 가립니다. 항목별 보유 기간은 [개인정보 처리방침](https://l9doaodgw6.execute-api.ap-northeast-2.amazonaws.com/privacy)에 있습니다.
+공지 요약은 Anthropic Claude API(Claude를 쓸 수 없을 때만 OpenAI API)로 만들고, 보내기 전에 본문과 첨부 글의 연락처·학번·사람 이름을 가립니다. 항목별 보유 기간은 [개인정보 처리방침](https://l9doaodgw6.execute-api.ap-northeast-2.amazonaws.com/privacy)에 있습니다.
 
 ## 설치와 실행
 

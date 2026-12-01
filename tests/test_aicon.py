@@ -80,7 +80,8 @@ def test_widget_and_e3_boards_share_one_request_a_run(aws):
     assert e3 == [aicon.WIDGET_URL, E3[0].list_url, aicon.WIDGET_URL, E3[1].list_url, aicon.WIDGET_URL, E3[2].list_url]
     origins = {i["PK"] for i in table.scan()["Items"] if i["PK"].startswith("ORIGIN#")}
     assert f"ORIGIN#{aicon.SERVER}" in origins and f"ORIGIN#{aicon.HOST}" not in origins
-    assert {b.key for b in E3} == {"kwlife", "kwlaw", "kwgame", "kwsports", "ingenium", "liberal", "semi", "huss", "inno"}
+    assert {b.key for b in E3} == {"kwlife", "kwlaw", "kwgame", "kwsports", "kwsee", "ingenium", "liberal", "semi", "huss",
+                                   "inno"}
 
 
 def test_the_old_host_gate_moves_to_the_server(aws):
@@ -97,7 +98,7 @@ def test_the_old_host_gate_moves_to_the_server(aws):
     # the cool-down now holds E3's boards too
     out = deptboards.collect(NOW, table, fetch=lambda url, **kw: calls.append(url) or FetchResult(None, "http_failure", 500))
     assert out[aicon.SERVER] == {"status": "skipped", "reason": "cooldown"}
-    assert len(calls) == 3 and not set(calls) & {b.list_url for b in E3}  # E1, E2 and E4 only
+    assert len(calls) == 4 and not set(calls) & {b.list_url for b in E3}  # E1, E2, E4 and E5 only
 
 
 def test_a_changed_widget_does_not_hold_up_the_e3_boards(aws):
@@ -199,11 +200,8 @@ def test_a_server_block_still_counts_for_e3(aws):
 def test_empty_widget_counts_toward_e3s_empty_round(aws):
     table, at = aws["public"], NOW
     empty = FetchResult("<html><body>점검 중</body></html>", None, 200)
-    assert deptboards.round_size(aicon.SERVER) == 10
-    for _ in range(5):  # the widget and E3's 9 boards all come back empty: a whole round is 10 answers
-        aicon.collect(at, table, fetch=lambda url: empty)
-        deptboards.collect(at, table, fetch=lambda url, **kw: empty)
-        at += timedelta(minutes=20)
+    assert deptboards.round_size(aicon.SERVER) == 11
+    for _ in range(11):  # the widget and E3's 10 boards all come back empty: a whole round is 11 answers
         aicon.collect(at, table, fetch=lambda url: empty)
         deptboards.collect(at, table, fetch=lambda url, **kw: empty)
         at += timedelta(minutes=20)

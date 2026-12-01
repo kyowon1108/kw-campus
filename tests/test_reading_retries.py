@@ -310,7 +310,7 @@ def test_end_to_end_only_missing_images_are_asked_again_and_at_most_two_model_ca
     after = item(table, KEY)
     assert after["read"]["status"] == "partial" and "retry_at" not in after["read"] and not queue(table)
     assert after["read"]["images"] == {"found": 3, "read": 2, "skipped": {"error": 1}}
-    assert int(politeness.state(table, "www.kw.ac.kr")["day_count"]) == 2 + 3 + 2  # 2 pages, 3 then 2 images
+    assert int(politeness.state(table, "www.kw.ac.kr")["body_day_count"]) == 2 + 3 + 2  # 2 pages, 3 then 2 images
     assert public_data.public_view(after)["read"] == {"status": "partial", "missing": ["images"]}
 
 

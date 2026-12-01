@@ -1,10 +1,11 @@
 import json
 from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 
 import pytest
 from boto3.dynamodb.types import TypeSerializer
 
-from kwcampus import discord, discordapi, dispatcher
+from kwcampus import discord, discordapi, dispatcher, embeds
 from kwcampus.config import KST
 from kwcampus.kwnotice.redaction import redact_text
 
@@ -84,12 +85,6 @@ def test_dispatcher_sends_nothing_while_notify_is_off(aws, monkeypatch):
     assert body == {"action": "post", "key": {"PK": "SRC#kw-notice", "SK": "N#53483"}, "channel": "academic"}
 
 
-def test_render_escapes_markdown_and_never_pings():
-    text = discord.render({**NOTICE, "title": "**긴급** @everyone [링크](x)"})
-    assert text.startswith("**[학사]** \\*\\*긴급\\*\\* @everyone \\[링크\\]\\(x\\)")
-    assert text.endswith(f"<{NOTICE['url']}>")
-
-
 JOB = {"action": "post", "key": {"PK": NOTICE["PK"], "SK": NOTICE["SK"]}, "channel": "academic"}
 EDIT = {**JOB, "action": "edit", "changed": ["title"]}
 CHANNELS = {"academic": "111"}
@@ -117,9 +112,9 @@ def test_sender_posts_once_and_edits_same_message(aws):
     # 10 minutes after posting: just fix the message, no reply
     assert run(aws, EDIT, fake, DAY + timedelta(minutes=10)) == "edited"
     mid = snowflake(DAY)
-    assert [(m, p, b["content"].splitlines()[0]) for m, p, b in fake.calls] == [
-        ("POST", "/channels/111/messages", "**[학사]** KLAS 보안 강화 안내"),
-        ("PATCH", f"/channels/111/messages/{mid}", "**[학사]** 제목 수정"),
+    assert [(m, p, b["embeds"][0]["title"]) for m, p, b in fake.calls] == [
+        ("POST", "/channels/111/messages", "KLAS 보안 강화 안내"),
+        ("PATCH", f"/channels/111/messages/{mid}", "제목 수정"),
     ]
 
 
@@ -144,7 +139,7 @@ def test_edit_after_half_an_hour_replies_once_per_kst_day(aws):
     later = {**EDIT, "changed": ["updated_date"]}
     assert run(aws, later, fake, DAY + timedelta(hours=8)) == "edited"
     assert fake.calls[-1][0] == "PATCH"
-    assert "(수정 2026-11-06)" in fake.calls[-1][2]["content"]
+    assert {"name": "수정일", "value": "2026-11-06", "inline": True} in fake.calls[-1][2]["embeds"][0]["fields"]
 
     # the next KST day (00:30 KST is still Nov 6 in UTC) may reply again, with the site's 수정일
     aws["public"].update_item(Key=JOB["key"], UpdateExpression="SET updated_date = :u",
@@ -190,14 +185,14 @@ def test_post_mentions_only_its_topic_role_and_not_at_night(aws):
     fake = FakeDiscord(lambda: DAY)
     assert run(aws, JOB, fake, DAY, ROLES) == "posted"
     _, _, body = fake.calls[-1]
-    assert body["content"].endswith("\n<@&777>")
+    assert body["content"] == "<@&777>"
     assert body["allowed_mentions"] == {"parse": [], "roles": ["777"]}
 
     # the edit keeps the role in the text (and as a mention: edits notify nobody)
     retitle(aws, "제목 수정")
     run(aws, EDIT, fake, DAY + timedelta(minutes=5), ROLES)
     _, _, body = fake.calls[-1]
-    assert body["content"].endswith("\n<@&777>") and body["allowed_mentions"] == {"parse": [], "roles": ["777"]}
+    assert body["content"] == "<@&777>" and body["allowed_mentions"] == {"parse": [], "roles": ["777"]}
 
     for hour in (22, 23, 0, 7):  # 22:00-08:00 KST: no mention
         item = {**NOTICE, "SK": f"N#{hour}"}
@@ -205,7 +200,7 @@ def test_post_mentions_only_its_topic_role_and_not_at_night(aws):
         night = datetime(2026, 11, 6, hour, 5, tzinfo=KST)
         run(aws, {**JOB, "key": {"PK": item["PK"], "SK": item["SK"]}}, fake, night, ROLES)
         _, _, body = fake.calls[-1]
-        assert "<@&" not in body["content"] and body["allowed_mentions"] == {"parse": []}
+        assert "content" not in body and body["allowed_mentions"] == {"parse": []}
     # 08:00 is daytime again (the next morning, past the 30-minute mention limit)
     item = {**NOTICE, "SK": "N#8"}
     aws["public"].put_item(Item=item)
@@ -219,12 +214,10 @@ def test_post_without_a_role_for_its_topic_pings_nobody(aws):
     fake = FakeDiscord(lambda: DAY)
     run(aws, JOB, fake, DAY, {**ROLES, "career": "not-a-snowflake"})
     _, _, body = fake.calls[-1]
-    assert "<@&" not in body["content"] and body["allowed_mentions"] == {"parse": []}
+    assert "<@&" not in json.dumps(body) and body["allowed_mentions"] == {"parse": []}
 
 
-def test_render_shows_the_sites_updated_date():
-    assert "2026-10-15 (수정 2026-10-20)" in discord.render({**NOTICE, "updated_date": "2026-10-20"})
-    assert "(수정" not in discord.render({**NOTICE, "updated_date": "2026-10-15"})
+def test_posted_at_reads_the_snowflake_time():
     assert discord.posted_at(snowflake(DAY)) == DAY.astimezone(UTC)
 
 
@@ -273,7 +266,7 @@ def test_urgent_notices_also_ping_the_urgent_role_even_at_night(aws):
     fake = FakeDiscord(lambda: DAY)
     run(aws, JOB, fake, DAY, ROLES)
     _, _, body = fake.calls[-1]
-    assert body["content"].endswith("\n<@&777> <@&779>")
+    assert body["content"] == "<@&777> <@&779>"
     assert body["allowed_mentions"] == {"parse": [], "roles": ["777", "779"]}
 
     night_item = {**item, "SK": "N#night"}
@@ -281,7 +274,7 @@ def test_urgent_notices_also_ping_the_urgent_role_even_at_night(aws):
     night = datetime(2026, 11, 6, 23, 40, tzinfo=KST)
     run(aws, {**JOB, "key": {"PK": item["PK"], "SK": "N#night"}}, fake, night, ROLES)
     _, _, body = fake.calls[-1]
-    assert body["content"].endswith("\n<@&779>") and "<@&777>" not in body["content"]
+    assert body["content"] == "<@&779>"
     assert body["allowed_mentions"] == {"parse": [], "roles": ["779"]}
 
     # without a 긴급 role configured an urgent night post pings nobody
@@ -394,6 +387,27 @@ def test_dispatcher_tells_school_edits_from_our_own_and_spots_reposts():
     assert jobs[1]["changed"] == ["category_id"]
 
 
+def test_a_new_updated_date_alone_fixes_the_message_quietly():
+    """Boards bump the 수정일 for a typo or a swapped file: the message shows the new date, nobody gets a note.
+    A new title (with or without a new 수정일) still gets one; a repost still goes out."""
+    today = date(2026, 11, 6)
+    old = {**NOTICE, "updated_date": "2026-10-15"}
+    jobs = dispatcher.jobs_for([
+        stream("MODIFY", {**old, "updated_date": "2026-10-16"}, old=old),
+        stream("MODIFY", {**old, "updated_date": "2026-10-16", "category_id": "general"}, old=old),
+        stream("MODIFY", {**old, "title": "바뀐 제목"}, old=old),
+        stream("MODIFY", {**old, "title": "바뀐 제목", "updated_date": "2026-10-16"}, old=old),
+        stream("MODIFY", {**DEPT, "title": "[필독] 2026-2 졸업요건 안내", "updated_date": "2026-09-01"}, old=DEPT),
+    ], today)
+    assert [(j["action"], j["changed"], j.get("quiet", False)) for j in jobs] == [
+        ("edit", ["updated_date"], True),
+        ("edit", ["updated_date", "category_id"], True),
+        ("edit", ["title"], False),
+        ("edit", ["title", "updated_date"], False),
+        ("repost", ["title", "updated_date"], False),
+    ]
+
+
 def test_dispatcher_resends_only_the_rejected_entries(monkeypatch):
     class Sqs:
         def __init__(self, fail_first):
@@ -451,9 +465,11 @@ def test_titles_that_may_name_someone_go_out_without_title_or_mention(aws):
     job = {"action": "post", "key": {"PK": item["PK"], "SK": item["SK"]}, "channel": "department"}
     discord.handle_job(job, aws["public"], aws["delivery"], "t", {"notice": "111"}, {"ei": "780"}, send=fake, now=DAY)
     _, _, body = fake.calls[-1]
-    assert body["content"].startswith("**[전자공학과]** 새 글이 올라왔어요. 제목은 링크를 눌러 확인해 주세요.")
-    assert "홍길동" not in body["content"] and body["allowed_mentions"] == {"parse": []}
-    assert discord.render({**NOTICE, "title": "장학생 김*수 외 3명"}).startswith("**[학사]** 새 글")
+    assert body["embeds"][0]["title"] == "새 글이 올라왔어요. 제목은 링크를 눌러 확인해 주세요."
+    assert body["embeds"][0]["footer"]["text"] == "전자공학과 · 광운대 공지"
+    assert "홍길동" not in json.dumps(body, ensure_ascii=False) and body["allowed_mentions"] == {"parse": []}
+    assert "content" not in body
+    assert embeds.render({**NOTICE, "title": "장학생 김*수 외 3명"})["embeds"][0]["title"] == embeds.SAFE_TITLE
 
 
 def test_urgent_rings_only_for_school_wide_notices(aws):
@@ -511,3 +527,207 @@ def test_a_school_edit_on_an_item_without_norm_v_is_a_real_edit():
                old={**old, "title": "문의 02-940-5114", "norm_v": 1}),
     ], today)
     assert [j.get("quiet", False) for j in jobs] == [False, False, False]
+
+
+# --- embeds on the wire (how they look: test_embeds.py) ------------------------------------------
+
+FACTS = {"deadlines": [{"kind": "신청마감", "at": "2026-11-18T23:59:59+09:00", "text": ""}],
+         "target": "재학생(소득 0~9구간)", "how_to_apply": "KLAS 장학조회", "confidence": Decimal("0.9")}
+
+
+def test_posts_carry_the_embed_unsuppressed_and_pings_stay_as_strict(aws):
+    aws["public"].put_item(Item=NOTICE)
+    fake = FakeDiscord(lambda: DAY)
+    run(aws, JOB, fake, DAY, ROLES)
+    _, _, body = fake.calls[-1]
+    assert "flags" not in body  # SUPPRESS_EMBEDS would hide the embed
+    assert body["content"] == "<@&777>" and body["allowed_mentions"] == {"parse": [], "roles": ["777"]}
+    assert "<@&" not in json.dumps(body["embeds"]) and len(body["embeds"]) == 1
+
+
+def record_of(aws, channel="academic"):
+    return aws["delivery"].get_item(Key={"PK": f"{NOTICE['PK']}|{NOTICE['SK']}", "SK": f"CH#{channel}"})["Item"]
+
+
+def test_a_school_retitle_turns_the_embed_amber_and_quiet_edits_keep_it(aws):
+    aws["public"].put_item(Item={**NOTICE, "updated_date": "2026-10-15"})
+    fake = FakeDiscord(lambda: DAY)
+    run(aws, JOB, fake, DAY, ROLES)
+    retitle(aws, "제목 수정")
+    assert run(aws, EDIT, fake, DAY + timedelta(hours=1), ROLES) == "edited_replied"
+    patch = next(b for m, _, b in reversed(fake.calls) if m == "PATCH")
+    assert patch["embeds"][0]["color"] == embeds.EDITED_COLOR
+    assert patch["embeds"][0]["footer"]["text"] == "학사 · 광운대 공지 · 수정됨 11/6"
+    assert fake.calls[-1][2]["content"].startswith("✏️ 공지가 수정됐어요")  # the reply stays plain text
+    assert record_of(aws)["edited_on"] == "2026-11-06"
+
+    # a 수정일 alone, later: quiet, no reply, and the message stays amber
+    aws["public"].update_item(Key=JOB["key"], UpdateExpression="SET updated_date = :u",
+                              ExpressionAttributeValues={":u": "2026-11-09"})
+    quiet = {**EDIT, "changed": ["updated_date"], "quiet": True}
+    assert run(aws, quiet, fake, DAY + timedelta(days=3), ROLES) == "edited_quietly"
+    _, _, body = fake.calls[-1]
+    assert body["embeds"][0]["color"] == embeds.EDITED_COLOR and "수정됨 11/6" in body["embeds"][0]["footer"]["text"]
+
+
+def test_a_quiet_edit_of_a_message_never_retitled_stays_in_its_topic_color(aws):
+    aws["public"].put_item(Item=NOTICE)
+    fake = FakeDiscord(lambda: DAY)
+    run(aws, JOB, fake, DAY)
+    retitle(aws, "KLAS 보안 강화 안내 (정규화)")
+    assert run(aws, {**EDIT, "quiet": True}, fake, DAY + timedelta(hours=3)) == "edited_quietly"
+    embed = fake.calls[-1][2]["embeds"][0]
+    assert embed["color"] == embeds.COLORS["academic"] and "수정됨" not in embed["footer"]["text"]
+    assert "edited_on" not in record_of(aws)
+
+
+def test_an_old_plain_text_message_becomes_an_embed_on_its_next_edit(aws):
+    aws["public"].put_item(Item=NOTICE)
+    mid = snowflake(DAY)
+    aws["delivery"].put_item(Item={"PK": f"{NOTICE['PK']}|{NOTICE['SK']}", "SK": "CH#academic", "status": "sent",
+                                   "channel_id": "111", "message_id": mid, "mentions": ["777"]})
+    fake = FakeDiscord(lambda: DAY)
+    assert run(aws, {**EDIT, "quiet": True}, fake, DAY + timedelta(hours=1)) == "edited_quietly"
+    method, path, body = fake.calls[-1]
+    assert (method, path) == ("PATCH", f"/channels/111/messages/{mid}")
+    assert body["flags"] == 0  # clears SUPPRESS_EMBEDS, which the old message carries
+    assert body["content"] == "<@&777>" and body["embeds"][0]["title"] == NOTICE["title"]
+    assert body["allowed_mentions"] == {"parse": [], "roles": ["777"]}
+    # without mentions the old text is cleared
+    aws["delivery"].update_item(Key={"PK": f"{NOTICE['PK']}|{NOTICE['SK']}", "SK": "CH#academic"},
+                                UpdateExpression="REMOVE mentions")
+    run(aws, {**EDIT, "quiet": True}, fake, DAY + timedelta(hours=2))
+    assert fake.calls[-1][2]["content"] == "" and fake.calls[-1][2]["allowed_mentions"] == {"parse": []}
+
+
+# --- fill-in: facts read after the post ------------------------------------------------------------
+
+FRESH = {**NOTICE, "posted_date": "2026-11-05", "updated_date": "2026-11-05", "ttl": 1}
+
+
+def test_a_fill_in_for_a_post_still_going_out_comes_back_through_sqs(aws):
+    """The record is claimed but has no message yet: the fill-in must not be lost as "nothing_to_edit"."""
+    aws["public"].put_item(Item={**FRESH, "extracted": FACTS})
+    key = {"PK": f"{NOTICE['PK']}|{NOTICE['SK']}", "SK": "CH#academic"}
+    aws["delivery"].put_item(Item={**key, "status": "claimed", "channel_id": "111",
+                                   "claimed_at": int(DAY.timestamp())})
+    fill = {**JOB, "action": "edit", "changed": ["extracted"], "quiet": True}
+    fake = FakeDiscord(lambda: DAY)
+    with pytest.raises(discordapi.RetryLater):
+        run(aws, fill, fake, DAY + timedelta(seconds=20), ROLES)
+    assert fake.calls == []  # the sender's handler makes it a batch item failure: SQS redelivers it
+    # a claim whose post died (stale): that post's retry renders the notice as it is then
+    assert run(aws, fill, fake, DAY + discord.STALE_CLAIM + timedelta(seconds=1), ROLES) == "nothing_to_edit"
+
+
+def test_a_fill_in_finds_a_post_in_flight_in_another_channel(aws):
+    """The notice's category moved after its post was claimed: the edit job names the new channel, the claim
+    is under the old one; the edit still waits for the post."""
+    aws["public"].put_item(Item={**FRESH, "extracted": FACTS})
+    pk = f"{NOTICE['PK']}|{NOTICE['SK']}"
+    aws["delivery"].put_item(Item={"PK": pk, "SK": "CH#general", "status": "claimed", "channel_id": "222",
+                                   "claimed_at": int(DAY.timestamp())})
+    fill = {**JOB, "action": "edit", "changed": ["extracted"], "quiet": True}  # channel "academic"
+    fake = FakeDiscord(lambda: DAY)
+    with pytest.raises(discordapi.RetryLater):
+        run(aws, fill, fake, DAY + timedelta(seconds=20), ROLES)
+    assert fake.calls == []
+    assert run(aws, fill, fake, DAY + discord.STALE_CLAIM + timedelta(seconds=1), ROLES) == "nothing_to_edit"
+    other = {**JOB, "key": {"PK": NOTICE["PK"], "SK": "N#other"}, "action": "edit", "changed": ["extracted"],
+             "quiet": True}
+    aws["public"].put_item(Item={**FRESH, "SK": "N#other", "extracted": FACTS})
+    assert run(aws, other, fake, DAY + timedelta(seconds=20), ROLES) == "nothing_to_edit"  # another notice's claim
+
+
+def test_a_fill_in_racing_a_title_edit_keeps_the_amber(aws):
+    """The fill-in read the record before the title edit marked edited_on; it patches again after reading it."""
+    aws["public"].put_item(Item={**FRESH, "extracted": FACTS})
+    fake = FakeDiscord(lambda: DAY)
+    run(aws, JOB, fake, DAY, ROLES)
+    key = {"PK": f"{NOTICE['PK']}|{NOTICE['SK']}", "SK": "CH#academic"}
+    raced = []
+
+    def send(method, path, token, body=None, timeout=10):
+        if method == "PATCH" and not raced:  # the title edit lands while the fill-in's PATCH is out
+            raced.append(True)
+            aws["delivery"].update_item(Key=key, UpdateExpression="SET edited_on = :d",
+                                        ExpressionAttributeValues={":d": "2026-11-06"})
+        return fake(method, path, token, body, timeout)
+
+    fill = {**JOB, "action": "edit", "changed": ["extracted"], "quiet": True}
+    assert run(aws, fill, send, DAY + timedelta(hours=2), ROLES) == "edited_quietly"
+    first, second = [b for m, _, b in fake.calls if m == "PATCH"]
+    assert first["embeds"][0]["color"] == embeds.COLORS["academic"]
+    assert second["embeds"][0]["color"] == embeds.EDITED_COLOR
+    assert second["embeds"][0]["footer"]["text"].endswith("수정됨 11/6")
+    assert second["embeds"][0]["description"].startswith("대상: ")
+    calls = len(fake.calls)
+    assert run(aws, fill, fake, DAY + timedelta(hours=3), ROLES) == "edited_quietly"
+    assert len(fake.calls) == calls + 1  # no race: one PATCH
+
+
+def test_a_title_edit_marks_edited_on_before_its_patch(aws):
+    aws["public"].put_item(Item={**NOTICE, "updated_date": "2026-10-15"})
+    fake = FakeDiscord(lambda: DAY)
+    run(aws, JOB, fake, DAY, ROLES)
+    retitle(aws, "제목 수정")
+    seen = []
+
+    def send(method, path, token, body=None, timeout=10):
+        if method == "PATCH":
+            seen.append(record_of(aws).get("edited_on"))
+        return fake(method, path, token, body, timeout)
+
+    run(aws, EDIT, send, DAY + timedelta(minutes=10), ROLES)
+    assert seen == ["2026-11-06"]
+
+
+def test_facts_read_after_the_post_make_one_quiet_edit_job():
+    today = date(2026, 11, 6)
+    read = {**FRESH, "extracted": FACTS, "body_hash": "ab", "read": {"status": "complete"}}
+    jobs = dispatcher.jobs_for([
+        stream("MODIFY", read, old=FRESH),  # first facts: fill in
+        # a re-read that found the same facts (only the read record moved): nothing
+        stream("MODIFY", {**read, "read": {"status": "complete", "tries": 2}}, old=read),
+        # facts the message doesn't show (unsure, or a title that may name someone): nothing
+        stream("MODIFY", {**FRESH, "extracted": {**FACTS, "confidence": Decimal("0.5")}}, old=FRESH),
+        stream("MODIFY", {**FRESH, "title": "장학생 김*수 외 3명", "extracted": FACTS},
+               old={**FRESH, "title": "장학생 김*수 외 3명"}),
+        # never announced: a seed row, an old pinned post; too old to fill in
+        stream("MODIFY", {**read, "seed": True}, old={**FRESH, "seed": True}),
+        stream("MODIFY", {**read, "pinned": True, "posted_date": "2026-09-01", "updated_date": "2026-09-01"},
+               old={**FRESH, "pinned": True, "posted_date": "2026-09-01", "updated_date": "2026-09-01"}),
+        stream("MODIFY", {**read, "posted_date": "2026-10-20", "updated_date": "2026-10-20"},
+               old={**FRESH, "posted_date": "2026-10-20", "updated_date": "2026-10-20"}),
+        # taken down: no job at all
+        stream("MODIFY", {**read, "removed": True}, old={**FRESH, "removed": True}),
+        # the deadline moved: fill in again
+        stream("MODIFY", {**read, "extracted": {**FACTS, "deadlines": [{"kind": "신청마감", "at": "2026-11-20"}]}},
+               old=read),
+    ], today)
+    fill = {"action": "edit", "key": {"PK": NOTICE["PK"], "SK": NOTICE["SK"]}, "channel": "academic",
+            "changed": ["extracted"], "quiet": True}
+    assert jobs == [fill, fill]
+    assert dispatcher.jobs_for([stream("MODIFY", read, old=FRESH)], today, notify=False) == []
+
+
+def test_a_fill_in_edits_quietly_within_14_days_and_leaves_older_messages(aws):
+    aws["public"].put_item(Item=FRESH)
+    fake = FakeDiscord(lambda: DAY)
+    run(aws, JOB, fake, DAY, ROLES)
+    assert "description" not in fake.calls[-1][2]["embeds"][0]
+    aws["public"].put_item(Item={**FRESH, "extracted": FACTS})
+    fill = {**JOB, "action": "edit", "changed": ["extracted"], "quiet": True}
+    assert run(aws, fill, fake, DAY + timedelta(hours=2), ROLES) == "edited_quietly"
+    method, _, body = fake.calls[-1]
+    embed = body["embeds"][0]
+    assert method == "PATCH" and embed["description"].startswith("대상: ")
+    assert embed["color"] == embeds.COLORS["academic"] and "수정됨" not in embed["footer"]["text"]
+    assert sum(1 for m, _, b in fake.calls if m == "POST") == 1  # no reply
+    assert "edited_on" not in record_of(aws)
+    calls = len(fake.calls)
+    assert run(aws, fill, fake, DAY + timedelta(days=15), ROLES) == "fill_too_old"
+    assert len(fake.calls) == calls
+    other = {**fill, "key": {"PK": NOTICE["PK"], "SK": "N#never"}}
+    aws["public"].put_item(Item={**FRESH, "SK": "N#never", "extracted": FACTS})
+    assert run(aws, other, fake, DAY, ROLES) == "nothing_to_edit"  # never posted

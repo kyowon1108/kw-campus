@@ -40,6 +40,12 @@ NEW_POST_WINDOW = timedelta(days=14)
 # Lambda. A weekday uses at most 41: main board 31 (30 daytime runs + 21:00), job board 6, FAQ 1,
 # campus 1-2 (3 on the first December weekday before the calendar runs drift apart).
 WWW_DAILY_CAP = 44
+# Notice page reads (the page, its images and files: extract, notice_assets, sweep) get their own requests a KST
+# day on top of the list cap, counted apart (politeness pool "body"): a list run never loses its turn to a page
+# read and a page read no longer waits for what the list runs leave. The load stays modest: www at most 44 + 40
+# = 84 a day, a department server (deptboards, aicon) 32 + 16 = 48, still a minute apart (MIN_INTERVAL). The
+# small outside sites (smallboards) get none: their page reads share their own cap, as before.
+BODY_DAILY_EXTRA = {"www": 40, "dept": 16}
 # A pinned post seen for the first time is only announced if it is this recent.
 PINNED_MAX_AGE = timedelta(days=3)
 

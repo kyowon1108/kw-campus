@@ -82,18 +82,11 @@ def channel_for(category_id: str) -> str | None:
         return None
     return CATEGORY_TO_CHANNEL.get(category_id, "notice")
 
-# Department boards and feeds by college: key (category "dept-<key>") → college topic.
-# A new board or feed needs a line here (tests/test_routing.py fails until it has one).
+# Department boards and feeds by college: key (category "dept-<key>") → college topic. Each board's and feed's
+# college is on its row (deptboards.BOARDS, wixfeeds.FEEDS); a new one without it fails tests/test_routing.py.
 COLLEGE_OF: dict[str, str] = {
-    **dict.fromkeys(("ei", "ee", "elcomm", "radiowave", "electric", "electricjob", "snme", "semicon"), "ei"),
     "aicon": "aicon",  # the college home widget, all four schools
-    **dict.fromkeys(("archi", "chemng", "architecture"), "eng"),  # 건축공학과, 화학공학과, 건축학과
-    "sports": "natsci",  # 스포츠융합과학과
-    **dict.fromkeys(("chss", "korean", "english", "psy", "dnaci", "media"), "chss"),
-    **dict.fromkeys(("law", "kwpa"), "law"),  # 법학부, 행정학과
-    "biz": "biz",
-    **dict.fromkeys(("kwlife", "kwlaw", "kwgame", "kwsports"), "kwlife"),
-    **dict.fromkeys(("ingenium", "liberal"), "ingenium"),  # 인제니움학부대학, 자율전공학부
+    **{b.key: b.college for b in (*deptboards.BOARDS, *wixfeeds.FEEDS) if b.college},
 }
 # The other topics are the channels themselves; the 학교-공지 channel is the "general" topic.
 _CHANNEL_TOPIC = {"notice": "general", "academic": "academic", "scholarship": "scholarship",

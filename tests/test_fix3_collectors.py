@@ -38,6 +38,7 @@ from kwcampus import (
     discord,
     discordapi,
     dispatcher,
+    embeds,
     politeness,
     routing,
     wwwboards,
@@ -238,8 +239,8 @@ def test_the_v3_bump_edits_stored_notices_quietly(raw, stored, old_norm):
 
 
 def test_school_edits_are_still_loud_after_the_bump():
-    # the site's 수정일 moved
-    assert not _rerun("문의 [REDACTED_PHONE]", "문의 02)940-5114", 2, updated="2026-11-06")[0].get("quiet")
+    # the site's 수정일 moved, the title is the same: fixed quietly (a new 수정일 alone never gets a note)
+    assert _rerun("문의 [REDACTED_PHONE]", "문의 02)940-5114", 2, updated="2026-11-06")[0].get("quiet")
     # a new word outside the masks
     assert not _rerun(f"{N} 학생 수상", "홍길동 학생 수상 취소", 2)[0].get("quiet")
     assert not _rerun("KLAS 보안 강화 안내", "KLAS 보안 강화 안내 (기간 연장)", 2)[0].get("quiet")
@@ -525,7 +526,7 @@ def test_titles_that_may_still_name_someone_go_out_without_the_title():
     missed = "2026 우수상 수상을 축하합니다 전자공학과 홍길동"
     assert redact_text(missed) == missed  # too far from the prize for redaction ...
     assert routing.name_risk("general", missed)  # ... so Discord shows the link only
-    assert discord.render({**NOTICE, "title": missed}).startswith("**[학사]** 새 글")
+    assert embeds.render({**NOTICE, "title": missed})["embeds"][0]["title"] == embeds.SAFE_TITLE
     for title in UNCHANGED + NEW_UNCHANGED:  # no school-wide look-alike loses its title
         assert not routing.name_risk("general", title), title
 

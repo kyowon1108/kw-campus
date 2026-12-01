@@ -393,6 +393,7 @@ def test_a_new_alumni_post_is_read_with_its_poster_and_never_its_files(aws):
     assert [b["type"] for b in claude.calls[0]["messages"][0]["content"]].count("image") == 1
     state = politeness.state(table, ALUMNI.server)
     assert int(state["day_count"]) == 2  # the page and the poster, both on 총동문회's own gate; no file request
+    assert "body_day_count" not in state and extract.page_for_host(ALUMNI.host).body_cap == 0  # no body pool
     assert slept and min(slept) >= politeness.ASSET_GAP_S  # a few seconds apart, like a browser opening the post
 
 
@@ -558,3 +559,16 @@ def test_no_test_reaches_the_network(no_network):
     assert swallowed
     assert any("192.0.2.1" in a for a in no_network) and ALUMNI.list_url in no_network  # still recorded
     no_network.clear()  # these were on purpose
+
+
+def test_council_notices_keep_their_poster_address_for_the_embed(aws):
+    """A council poster on the site's own storage is stored with the notice (the Discord embed's thumbnail);
+    one anywhere else is not."""
+    table = aws["public"]
+    elsewhere = COUNCIL_PAGE.replace("https://lqptfesfsgpdjlzwxhbt.supabase.co/", "https://cdn.example.com/", 1)
+    smallboards.collect(NOW, table, fetch=site(pages={COUNCIL.list_url: elsewhere}))
+    rows = notices(table, "council")
+    thumbs = [r.get("thumb") for r in rows.values()]
+    assert any(thumbs) and all(t is None or t.startswith(f"https://{smallboards.THUMB_HOST}/") for t in thumbs)
+    assert sum(t is None for t in thumbs) >= 1  # the one moved off the council's storage has none
+    assert "thumb" not in next(iter(notices(table, "alumni").values()))

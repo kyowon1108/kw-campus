@@ -154,16 +154,17 @@ class KwCampusStack(cdk.Stack):
                 max_event_age=max_event_age,
             )
 
-        # Up to 11 requests a run (www, E1-E4, two Wix hosts, the 총동문회, 총학생회 and 현장실습 servers, www
+        # Up to 12 requests a run (www, E1-E5, two Wix hosts, the 총동문회, 총학생회 and 현장실습 servers, www
         # again after a 61 s wait), each bounded by fetch.WORST_CASE_S; a collector with less time left than
         # that skips its request (most runs need far fewer: the Wix hosts and smallboards come every 2-4 hours).
         # retries=0: a failed or slow run must not hit the school's servers again a minute later.
         # One at a time: a manual run can never overlap a scheduled one (the 60 s gap holds), and a
         # run held back by that is dropped after 5 minutes instead of retried for hours.
-        # The page runs extract with OpenAI (KW_EXTRACT_MODEL unset: extract's default gpt-5.4-mini) and read
+        # The page runs extract with Claude (KW_EXTRACT_MODEL unset: extract's default claude-opus-5-5; OpenAI only
+        # when the Anthropic key fails) and read
         # a notice's images and files too (notice_assets: up to 60 s, inside the 150 s): 512 MB for parsing a
         # 15 MB PDF or HWP and sending 4 MB of images, as on the bridge, which reads the same files.
-        collector = fn("Collector", "kwcampus.collector.handler", 150, {"KW_EXTRACT_PROVIDER": "openai"}, memory=512,
+        collector = fn("Collector", "kwcampus.collector.handler", 150, {"KW_EXTRACT_PROVIDER": "anthropic"}, memory=512,
                        retries=0, concurrency=1, max_event_age=cdk.Duration.minutes(5))
         dispatcher = fn("Dispatcher", "kwcampus.dispatcher.handler", 30, {"KW_DISCORD_QUEUE_URL": queue.queue_url})
         sender = fn("DiscordSender", "kwcampus.discord.handler", 60)
@@ -175,6 +176,10 @@ class KwCampusStack(cdk.Stack):
         ops_digest = fn("OpsDigest", "kwcampus.opsdigest.handler", 60, {
             "KW_DISCORD_QUEUE_URL": queue.queue_url, "KW_DISCORD_DLQ_URL": dlq.queue_url,
             "KW_BRIDGE_TABLE": bridge_table.table_name}, retries=0)
+        # kw-alarms → #운영 at once (opsalarm.handler): one "ops" job per alarm per 6 hours, no Discord
+        # secret. Async from SNS: two retries within the hour; a retried delivery posts once (its state row).
+        ops_alarm = fn("OpsAlarm", "kwcampus.opsalarm.handler", 30, {"KW_DISCORD_QUEUE_URL": queue.queue_url},
+                       retries=2, max_event_age=cdk.Duration.hours(1))
         # Up to 14 pages a minute apart per server (regulations, then www): about 10 minutes at most.
         # 512 MB for parsing the 1.2 MB 다전공 page. retries=0: a failed run waits for next Monday.
         rule_watch = fn("RuleWatch", "kwcampus.rulewatch.handler", 900, {"KW_DISCORD_QUEUE_URL": queue.queue_url},
@@ -261,6 +266,17 @@ class KwCampusStack(cdk.Stack):
         # deployed digest got AccessDenied); both only read, and the code keeps to the kw-* alarms
         ops_digest.add_to_role_policy(iam.PolicyStatement(
             actions=["cloudwatch:GetMetricData", "cloudwatch:DescribeAlarms"], resources=["*"]))
+        # DescribeAlarmHistory takes the alarm resource: the digest asks one kw-* alarm at a time (AlarmName set)
+        ops_digest.add_to_role_policy(iam.PolicyStatement(
+            actions=["cloudwatch:DescribeAlarmHistory"],
+            resources=[f"arn:aws:cloudwatch:{self.region}:{self.account}:alarm:kw-*"]))
+
+        # alarm → #운영: its own state rows (MARK#alarm/<name>: when it last posted, how many firings it held back)
+        # and one send to the Discord queue. No reads of notices, no SSM.
+        ops_alarm.add_to_role_policy(iam.PolicyStatement(
+            actions=["dynamodb:UpdateItem"], resources=[public.table_arn],
+            conditions={"ForAllValues:StringLike": {"dynamodb:LeadingKeys": ["MARK#alarm/*"]}}))
+        ops_alarm.add_to_role_policy(iam.PolicyStatement(actions=["sqs:SendMessage"], resources=[queue.queue_arn]))
 
         # rule watcher: the collectors' gate rows (ORIGIN#*) and its own state (RULEWATCH#*) in kw-public, the
         # collectors' kill switch, and one send to the Discord queue
@@ -427,9 +443,10 @@ class KwCampusStack(cdk.Stack):
         topic = sns.Topic(self, "Alarms", topic_name="kw-alarms")
         if alarm_email:
             topic.add_subscription(subs.EmailSubscription(alarm_email))
+        topic.add_subscription(subs.LambdaSubscription(ops_alarm))  # every kw-* alarm to #운영
         action = cw_actions.SnsAction(topic)
 
-        def alarm(name: str, metric: cw.IMetric, threshold: float = 1) -> None:
+        def alarm(name: str, metric: cw.IMetric, threshold: float = 1, notify: bool = True) -> None:
             a = cw.Alarm(
                 self, name,
                 alarm_name=f"kw-{name}",
@@ -439,7 +456,8 @@ class KwCampusStack(cdk.Stack):
                 comparison_operator=cw.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
                 treat_missing_data=cw.TreatMissingData.NOT_BREACHING,
             )
-            a.add_alarm_action(action)
+            if notify:
+                a.add_alarm_action(action)
 
         five_min = cdk.Duration.minutes(5)
         for f in (collector, dispatcher, sender, interactions, campus, public_mcp, bridge, bridge_result, bridge_ws,
@@ -450,6 +468,9 @@ class KwCampusStack(cdk.Stack):
         # the #운영 functions: a digest or a watch run that failed (the digest then never arrives)
         for f in (ops_digest, rule_watch):
             alarm(f"{f.node.id.lower()}-errors", f.metric_errors(period=five_min))
+        # The alarm forwarder failing must not publish to kw-alarms (it would call itself again): no action. Its
+        # firings still reach #운영 in the next morning's digest (DescribeAlarmHistory, kw-opsalarm-errors).
+        alarm("opsalarm-errors", ops_alarm.metric_errors(period=five_min), notify=False)
         # 5xx answers that never raise in the function (adapter or integration failures, timeouts)
         for name, http_api in (("bridge", bridge_api), ("public-api", api), ("discord-api", discord_api)):
             alarm(f"{name}-5xx", http_api.metric_server_error(period=five_min), threshold=3)
@@ -490,6 +511,10 @@ class KwCampusStack(cdk.Stack):
                                   ("agent-unexpected", "AgentOutcomeUnexpected")):
             alarm(f"bridge-{name}", cw.Metric(namespace="KwCampus", metric_name=metric_name, statistic="Sum",
                                              period=cdk.Duration.minutes(15)), threshold=5)
+        # Requests the bridge app cut at its own deadline (BridgeDeadline, bridge/requestlog.py REQUEST_DEADLINE_S):
+        # a stuck tool or a slow DynamoDB, before the 30 s Lambda timeout would kill the runtime.
+        alarm("bridge-deadline", cw.Metric(namespace="KwCampus", metric_name="BridgeDeadline", statistic="Sum",
+                                           period=five_min), threshold=3)
         if alarm_email:
             # Credits and refunds left out: with them counted, the alarm stays quiet while credits last.
             budgets.CfnBudget(self, "MonthlyBudget", budget=budgets.CfnBudget.BudgetDataProperty(

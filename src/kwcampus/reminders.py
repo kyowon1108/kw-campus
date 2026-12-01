@@ -12,6 +12,11 @@ notice is still up, its deadline unchanged and its message still there, and reco
 the delivery table, so a notice gets each level at most once. Replies mention nobody. Removed
 notices, seed rows (never announced) and the FAQ are skipped here already. While the
 /kw/collector/notify switch is off nothing is sent.
+
+The same loop finds notices whose last 신청마감 passed in the last CLOSE_LOOKBACK_DAYS days and puts a "close"
+job on the queue for each: the sender turns the message's embed grey with "마감됨", quietly. A run that
+failed (the schedule does not retry) is made up by the next one; the jobs repeat on every run in the
+window, and the sender closes each deadline once (closed_at), so the repeats cost a record read and no PATCH.
 """
 
 from __future__ import annotations
@@ -31,6 +36,7 @@ from kwcampus.public_data import SOURCES
 from kwcampus.routing import channel_for
 
 LEVELS = (3, 1)  # D-3 and D-1
+CLOSE_LOOKBACK_DAYS = 7  # a deadline that passed this many days ago or fewer still gets its close job
 
 
 def gap_to_next_run(today: date) -> int:
@@ -43,6 +49,18 @@ def due_levels(days_left: int, gap: int) -> list[int]:
     return [level for level in LEVELS if days_left - gap < level <= days_left]
 
 
+def just_closed(extracted: object, today: date) -> dict | None:
+    """The last 신청마감, when every one has passed, the latest within CLOSE_LOOKBACK_DAYS before today."""
+    if not isinstance(extracted, dict) or next_application(extracted, today) is not None:
+        return None
+    past = [d for d in extracted.get("deadlines") or [] if d.get("kind") == "신청마감" and parse_at(d.get("at"))]
+    last = max(past, key=lambda d: str(d["at"]), default=None)
+    if last is None:
+        return None
+    days_ago = (today - parse_at(last["at"])[0]).days
+    return last if 1 <= days_ago <= CLOSE_LOOKBACK_DAYS else None
+
+
 def jobs_for(items: list[dict], today: date, now_ts: float | None = None) -> list[dict]:
     now_ts = time.time() if now_ts is None else now_ts
     gap, jobs = gap_to_next_run(today), []
@@ -50,13 +68,17 @@ def jobs_for(items: list[dict], today: date, now_ts: float | None = None) -> lis
         if item.get("removed") or item.get("seed") or (item.get("ttl") and int(item["ttl"]) <= now_ts):
             continue
         channel = channel_for(str(item.get("category_id") or ""))
+        if channel is None:
+            continue
+        key = {"PK": item["PK"], "SK": item["SK"]}
         deadline = next_application(item.get("extracted"), today)
-        if channel is None or deadline is None:
+        if deadline is None:
+            if closed := just_closed(item.get("extracted"), today):
+                jobs.append({"action": "close", "key": key, "channel": channel, "at": closed["at"]})
             continue
         levels = due_levels((parse_at(deadline["at"])[0] - today).days, gap)
         if levels:
-            jobs.append({"action": "remind", "key": {"PK": item["PK"], "SK": item["SK"]}, "channel": channel,
-                         "levels": levels, "at": deadline["at"]})
+            jobs.append({"action": "remind", "key": key, "channel": channel, "levels": levels, "at": deadline["at"]})
     return jobs
 
 

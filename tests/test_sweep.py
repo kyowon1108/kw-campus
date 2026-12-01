@@ -43,14 +43,14 @@ THURSDAY_NIGHT = datetime(2026, 11, 5, 22, 0, 5, tzinfo=KST)  # after the day's 
 SATURDAY_NIGHT = datetime(2026, 11, 7, 22, 0, 5, tzinfo=KST)  # no list runs on a weekend
 NIGHT = SATURDAY_NIGHT
 EE2_URL = EE_URL.replace("646", "647")
-ARCHI_URL = "https://archi.kw.ac.kr/community/notice.php?BoardMode=view&UID=11"
+ARCHI_URL = "https://chss.kw.ac.kr/notice/news.php?BoardMode=view&UID=11"
 ARCHI_PAGE = '<div class="view_con"><p>건축공학과 졸업설계 전시회를 11월 25일부터 엽니다. 많은 관심 바랍니다.</p></div>'
 ALUMNI_URL = "https://www.kwuaa.com/bbs/board.php?bo_table=notice&wr_id=90"
 ALUMNI_PAGE = ('<article id="bo_v"><section id="bo_v_info"><strong class="if_date">26-11-01 10:00</strong></section>'
                '<div id="bo_v_con"><p>총동문회 장학생 선발: 신청은 11월 20일까지 사무국으로 보내 주세요.</p></div></article>')
 PAGES = {WWW_URL: WWW_PAGE, EE_URL: EE_PAGE, EE2_URL: EE_PAGE.replace("20일", "21일"), ARCHI_URL: ARCHI_PAGE,
          ALUMNI_URL: ALUMNI_PAGE}
-SOURCES = ["kw-notice", "dept-ee", "dept-archi", "internship", "dept-media", "council"]
+SOURCES = ["kw-notice", "dept-ee", "dept-chss", "internship", "dept-media", "council"]
 
 
 @pytest.fixture(autouse=True)
@@ -75,8 +75,18 @@ def go(table, at=NIGHT, pages=PAGES, claude=None, calls=None, log=None, pictures
 
 
 def used(table, origin: str, at: datetime, count: int) -> None:
+    """The list requests' count for the day."""
     table.put_item(Item={"PK": f"ORIGIN#{origin}", "SK": "STATE", "day": at.astimezone(KST).strftime("%Y-%m-%d"),
                          "day_count": count})
+
+
+def leave(table, page, at: datetime, spare: int) -> None:
+    """The server's count for the day so that its page reads have `spare` requests left (extract.spare): in its
+    body pool where it has one, else in the daily cap after the list runs' share."""
+    if not page.body_cap:
+        return used(table, page.origin, at, page.daily_cap - extract._reserve(page, at) - spare)
+    table.put_item(Item={"PK": f"ORIGIN#{page.origin}", "SK": "STATE",
+                         "body_day": at.astimezone(KST).strftime("%Y-%m-%d"), "body_day_count": page.body_cap - spare})
 
 
 def state(table):
@@ -85,9 +95,10 @@ def state(table):
 
 # --- the night's leftover ---------------------------------------------------------------------------------------
 
-def test_a_weekday_night_leaves_the_department_servers_nothing_and_a_weekend_night_plenty(aws, monkeypatch):
-    """After a full weekday the department servers have used 31 of their 32 requests on list runs: one left, under
-    the margin. 총동문회's server, checked every 4 hours, has most of its cap left. On a weekend everything is."""
+def test_a_weekday_night_reads_from_the_body_pool_above_its_margin(aws, monkeypatch):
+    """After a full weekday the department servers' list runs have used 31 of their 32 requests; the sweep reads
+    from the body pool (16 a day) instead, and never below its margin: a pool the day's page runs used down to it
+    gets nothing more. 총동문회's server has no body pool: its cap after its 4 checks is plenty."""
     monkeypatch.setattr(sweep, "sources", lambda: ["dept-ee", "alumni"])
     table = aws["public"]
     keys(aws)
@@ -96,22 +107,25 @@ def test_a_weekday_night_leaves_the_department_servers_nothing_and_a_weekend_nig
     ee = extract.page_for_host("ee.kw.ac.kr")
     alumni = extract.page_for_host("www.kwuaa.com")
     assert extract.runs_left(THURSDAY_NIGHT) == 0 and extract._reserve(ee, THURSDAY_NIGHT) == 0
-    used(table, ee.origin, THURSDAY_NIGHT, len(extract._LIST_RUNS))  # 31 list runs
+    leave(table, ee, THURSDAY_NIGHT, notice_assets.margin(ee))  # the page runs took all but the margin
     used(table, alumni.origin, THURSDAY_NIGHT, len(extract.check_slots(alumni.check_every)))  # 4 checks
-    assert extract.spare(table, ee, THURSDAY_NIGHT) == 1 < notice_assets.margin(ee) + 1
     calls = []
     out = go(table, THURSDAY_NIGHT, calls=calls)
     assert calls == [ALUMNI_URL] and out["sweep_no_spare"] == 1  # E1: nothing above its margin
     calls.clear()
-    out = go(table, SATURDAY_NIGHT, calls=calls, pictures=[(POSTER_A, PNG)])  # a weekend: the day's whole cap
+    used(table, ee.origin, THURSDAY_NIGHT, len(extract._LIST_RUNS))  # 31 list runs, no page read yet today
+    assert extract.spare(table, ee, THURSDAY_NIGHT) == ee.body_cap == 16
+    out = go(table, THURSDAY_NIGHT + timedelta(minutes=20), calls=calls, pictures=[(POSTER_A, PNG)])
     assert calls == [EE_URL] and out["sweep_extracted"] == 1
     assert item(table, {"PK": "SRC#dept-ee", "SK": "N#646"})["read"]["status"] == "complete"  # its poster too
+    state = politeness.state(table, ee.origin)
+    assert (int(state["day_count"]), int(state["body_day_count"])) == (31, 1)  # the list count untouched
 
 
-def test_margins_scale_with_the_servers_cap():
-    assert notice_assets.margin(extract.page_for_host("ee.kw.ac.kr")) == 3  # 32
-    assert notice_assets.margin(extract.page_for_host(NOTICE_HOST)) == 4  # 44
-    assert notice_assets.margin(extract.page_for_host("www.kwuaa.com")) == 1  # 12
+def test_margins_scale_with_the_servers_page_read_cap():
+    assert notice_assets.margin(extract.page_for_host("ee.kw.ac.kr")) == 1  # body pool 16
+    assert notice_assets.margin(extract.page_for_host(NOTICE_HOST)) == 4  # body pool 40
+    assert notice_assets.margin(extract.page_for_host("www.kwuaa.com")) == 1  # no pool: its cap 12
 
 
 def test_an_image_on_another_server_keeps_that_servers_margin(aws, monkeypatch):
@@ -123,7 +137,7 @@ def test_an_image_on_another_server_keeps_that_servers_margin(aws, monkeypatch):
     claude, outs = FakeClaude(), []
     for night in range(2):
         at = NIGHT + timedelta(days=night)
-        used(table, www.origin, at, www.daily_cap - notice_assets.margin(www) - extract._reserve(www, at))
+        leave(table, www, at, notice_assets.margin(www))
         outs.append(go(table, at, calls=(calls := []), claude=claude, pictures=[(POSTER_A, PNG)]))
         assert calls == [EE_URL]
         assert extract.spare(table, www, at) == notice_assets.margin(www)  # www's margin untouched
@@ -145,7 +159,7 @@ def test_too_little_text_and_an_unread_poster_end_partial_without_a_call(aws, mo
     claude, calls, outs = FakeClaude(), [], []
     for night in range(3):
         at = NIGHT + timedelta(days=night)
-        used(table, www.origin, at, www.daily_cap - extract._reserve(www, at) - notice_assets.margin(www) - 2)
+        leave(table, www, at, notice_assets.margin(www) + 2)
         outs.append(go(table, at, pages={WWW_URL: EMPTY_PAGE}, calls=calls, claude=claude, pictures=[(POSTER_A, PNG)]))
     assert calls == [WWW_URL, WWW_URL] and claude.calls == []
     assert outs[0]["sweep_waiting"] == 1 and outs[1]["sweep_recorded"] == 1 and outs[2] == {"status": "idle"}
@@ -161,7 +175,7 @@ def test_one_notice_a_server_a_run_newest_first_and_the_cursor_moves_on(aws):
     put(table, "dept-ee", 646, EE_URL, posted="2026-10-01")
     put(table, "dept-ee", 647, EE2_URL, posted="2026-11-02")  # same server (E1), newer
     put(table, "kw-notice", 1001, WWW_URL)
-    put(table, "dept-archi", 11, ARCHI_URL)  # E2
+    put(table, "dept-chss", 11, ARCHI_URL)  # E2
     calls, claude = [], FakeClaude()
     out = go(table, calls=calls, claude=claude)
     assert sorted(calls) == sorted([EE2_URL, WWW_URL, ARCHI_URL]) and out["sweep_extracted"] == 3
@@ -261,7 +275,7 @@ def test_a_changed_text_with_skipped_assets_waits_instead_of_a_call_on_the_text_
     key = put(table, "kw-notice", 1001, WWW_URL, extract_v=1, extracted=facts, body_hash="0" * 16,
               body_hash_by="page", extracted_at=int(NIGHT.timestamp()))
     www = extract.page_for_host(NOTICE_HOST)
-    used(table, www.origin, NIGHT, www.daily_cap - extract._reserve(www, NIGHT) - notice_assets.margin(www) - 2)
+    leave(table, www, NIGHT, notice_assets.margin(www) + 2)
     claude = FakeClaude()
     out = go(table, claude=claude, pictures=[(POSTER_A, PNG)])  # the page goes; its poster can't
     assert out["sweep_waiting"] == 1 and claude.calls == []
@@ -526,7 +540,7 @@ def test_the_cursor_walks_a_few_sources_a_run_and_goes_idle(aws):
 def test_the_ops_line_says_how_many_are_left_and_a_failure_hides_nothing_else(aws, monkeypatch):
     table = aws["public"]
     assert sweep.remaining(table) is None
-    table.put_item(Item={**sweep.STATE, "next": 3, "left": {"kw-notice": 5, "dept-ee": 2, "dept-archi": 0}})
+    table.put_item(Item={**sweep.STATE, "next": 3, "left": {"kw-notice": 5, "dept-ee": 2, "dept-chss": 0}})
     assert sweep.remaining(table) == (7, False)
     b = {"new": 3, "read": {"done": 1, "partial": 0, "pending": 2, "title": 0, "expired": 0}}
     assert opsdigest.reading_line(b, {"queue": 2, "oldest_h": 1, "sweep": sweep.remaining(table)}).endswith(

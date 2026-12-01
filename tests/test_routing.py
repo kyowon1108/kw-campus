@@ -38,7 +38,7 @@ def test_every_department_board_and_feed_belongs_to_a_college():
     categories = ["dept-aicon", *(b.category_id for b in deptboards.BOARDS if not b.office),
                   *(f.category_id for f in wixfeeds.FEEDS)]
     missing = [c for c in categories if not (topic_for(c) and TOPIC_BY_KEY[topic_for(c)].college)]
-    assert missing == [], "add these to routing.COLLEGE_OF"
+    assert missing == [], "give these a college on their row (deptboards.BOARDS, wixfeeds.FEEDS)"
     # and no college role is left without a board
     assert {t.key for t in TOPICS if t.college} == {topic_for(c) for c in categories}
 

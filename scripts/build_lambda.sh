@@ -23,6 +23,11 @@ DATA_RELEASE="$KW_MCP_DIR/dist/data"
 OUT=build/lambda
 TMP=build/lambda.tmp
 
+# The bundle's kwcampus code comes from `git archive HEAD` below: edits not committed yet would be tested
+# here but not shipped, so refuse to build until src/kwcampus is clean.
+git diff --quiet HEAD -- src/kwcampus && [ -z "$(git ls-files --others --exclude-standard src/kwcampus)" ] \
+  || { echo "error: commit src/kwcampus first: the bundle is built from HEAD" >&2; exit 1; }
+
 if [ ! -f "$RELEASE/latest.json" ]; then
   echo "error: no kw-mcp release in $RELEASE. Run scripts/release.sh in kw-mcp first." >&2
   exit 1
@@ -98,7 +103,7 @@ find "$TMP/lambda" -name '__pycache__' -prune -exec rm -rf {} +
 # anthropic: the collector's notice extraction (kwcampus/extract.py) imports it; pypdf and olefile (kw-mcp's
 # dependencies, in the export above) read the attachments of notices in the page runs
 for f in run.sh kwcampus/__init__.py kw_mcp/__init__.py anthropic/__init__.py pypdf/__init__.py olefile/__init__.py \
-         kwcampus/bridge/static/latest.json; do
+         kwcampus/opsalarm.py kwcampus/embeds.py kwcampus/bridge/requestlog.py kwcampus/bridge/static/latest.json; do
   [ -e "$TMP/lambda/$f" ] || { echo "error: the bundle lacks $f" >&2; exit 1; }
 done
 

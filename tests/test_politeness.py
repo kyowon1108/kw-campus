@@ -89,6 +89,76 @@ def test_last_by_records_who_asked(aws):
     assert politeness.state(table, ORIGIN)["last_by"] == "aicon"
 
 
+# --- the page reads' own pool ------------------------------------------------------------------
+
+def test_page_reads_and_list_requests_never_take_each_others_cap(aws):
+    """Both ways: the list requests get their whole cap after the page reads used theirs, and the page reads get
+    their pool after the list requests used all of theirs."""
+    table, at = aws["public"], NOW
+    for _ in range(16):
+        assert politeness.acquire(table, ORIGIN, at, 16, pool="body").granted
+        at += politeness.MIN_INTERVAL
+    assert politeness.acquire(table, ORIGIN, at, 16, pool="body").reason == "daily_cap"
+    for _ in range(32):
+        assert politeness.acquire(table, ORIGIN, at, 32).granted
+        at += politeness.MIN_INTERVAL
+    assert politeness.acquire(table, ORIGIN, at, 32).reason == "daily_cap"
+    state = politeness.state(table, ORIGIN)
+    assert (int(state["day_count"]), int(state["body_day_count"])) == (32, 16)
+
+    other = "61.111.6.200"
+    for _ in range(32):
+        assert politeness.acquire(table, other, at, 32).granted
+        at += politeness.MIN_INTERVAL
+    assert politeness.acquire(table, other, at, 16, pool="body").granted  # the lists' cap spent: still a page read
+    assert politeness.day_count(politeness.state(table, other), at) == 32
+    assert politeness.day_count(politeness.state(table, other), at, "body") == 1
+
+
+def test_both_pools_share_the_servers_gap_cool_down_and_off_switch(aws):
+    table = aws["public"]
+    assert politeness.acquire(table, ORIGIN, NOW, 32).granted
+    assert politeness.acquire(table, ORIGIN, NOW + timedelta(seconds=30), 16, pool="body").reason == "too_soon"
+    assert politeness.acquire(table, ORIGIN, NOW + timedelta(seconds=60), 16, pool="body", interval=timedelta(
+        seconds=politeness.ASSET_GAP_S)).granted
+    assert politeness.acquire(table, ORIGIN, NOW + timedelta(seconds=61), 32).reason == "too_soon"  # its gap counts
+    politeness.record_block(table, ORIGIN, NOW + timedelta(minutes=2), "rate_limit")
+    assert politeness.acquire(table, ORIGIN, NOW + timedelta(minutes=10), 16, pool="body").reason == "cooldown"
+    for hours in (1, 3):
+        politeness.record_block(table, ORIGIN, NOW + timedelta(hours=hours), "forbidden")
+    assert politeness.acquire(table, ORIGIN, NOW + timedelta(days=3), 16, pool="body").reason == "disabled_after_blocks"
+
+
+def test_a_page_read_racing_a_list_request_loses_its_permit(aws):
+    """One version check for the whole item: a list request landing after a page read's read of the gate wins."""
+    table = aws["public"]
+    real_get = table.get_item
+
+    class Racing:
+        def get_item(self, **kw):
+            item = real_get(**kw)
+            politeness.acquire(table, ORIGIN, NOW, 32)  # lands right after our read
+            return item
+
+        def __getattr__(self, name):
+            return getattr(table, name)
+
+    assert politeness.acquire(Racing(), ORIGIN, NOW, 16, pool="body").reason == "raced"
+    assert "body_day_count" not in politeness.state(table, ORIGIN)
+
+
+def test_each_pool_starts_again_every_kst_day(aws):
+    table = aws["public"]
+    late = datetime(2026, 11, 5, 14, 59, tzinfo=UTC)  # 23:59 KST
+    assert politeness.acquire(table, ORIGIN, late, 1, pool="body").granted
+    assert politeness.acquire(table, ORIGIN, late + timedelta(seconds=60), 32).granted  # 00:00 KST: a new day
+    after = late + timedelta(seconds=120)
+    state = politeness.state(table, ORIGIN)
+    assert politeness.day_count(state, after, "body") == 0 and politeness.day_count(state, after) == 1
+    assert politeness.acquire(table, ORIGIN, after, 1, pool="body").granted  # yesterday's page read is gone
+    assert politeness.day_count(politeness.state(table, ORIGIN), after, "body") == 1
+
+
 def test_source_back_off_and_switch_off(aws, capsys):
     table, key = aws["public"], {"PK": "SRC#kw-job", "SK": "STATE"}
 

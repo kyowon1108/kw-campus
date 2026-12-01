@@ -13,16 +13,22 @@ boards, servers and alarms only: no notice titles, no Discord members, no invite
 - reading health: of the period's new notices, how many were read in full (complete, body_only,
   privacy_skip), in part (partial, failed), are still pending (no read record, or a retry planned) or had
   only a title to read; the page queue (BODYQ) and its oldest row's age; notices first seen 14 days
-  before the period that were never read (their queue row ran out): any of those makes the day worth a look;
-  and how many older notices the sweep still has to read again (sweep.remaining: "+" while some source hasn't
-  been walked yet).
-  Also sent as Digest* metrics;
+  before the period that were never read (their queue row ran out); and how many older notices the sweep
+  still has to read again (sweep.remaining: "+" while some source hasn't been walked yet).
+  Also sent as Digest* metrics. Reading is worth a look only when it got worse: EXPIRED_WARN or more notices
+  expired unread in the period, or the queue's oldest row is QUEUE_AGE_WARN_H old (half its 14-day life).
+  A few expired notices are normal (a server's daily cap ran out), so those alone stay an info line;
 - Discord delivery: jobs waiting on kw-discord, jobs in kw-discord-dlq, the sender's retries;
 - invites: the DINVITES#<date> counters of the period and the running total (DINVITES#total);
-- CloudWatch alarms named kw-* in ALARM.
+- CloudWatch alarms named kw-*: how many times each went into ALARM in the period (DescribeAlarmHistory,
+  StateUpdate items), and those still in ALARM with no new firing ("계속"): "kw-bridge-5xx 14번".
 
-When nothing needs a look it is one line: "✅ 어제 이상 없음 · 새 공지 12 · 초대 3". A part that couldn't be
-read says so ("확인 못 함") and counts as something to look at.
+⚠️ only when something needs a look: a server or source off or paused, notice pages that failed, a Discord
+DLQ message or a backlog of BACKLOG_WARN jobs, an alarm that fired, reading that got worse (above). Otherwise
+"✅ 어제 이상 없음 · 새 공지 12 · 초대 3" and the reading line under it. A part that couldn't be read says so
+("확인 못 함") and counts as something to look at.
+
+A kw-* alarm going into ALARM is also told in #운영 at once, by a second Lambda (opsalarm.py, kw-opsalarm).
 
 The message goes to the Discord queue as an "ops" job; the sender posts it to the "ops" channel of
 /kw/discord/channels (scripts/discord_setup.py sets it). This function holds no Discord secret.
@@ -30,11 +36,13 @@ Reads: kw-public GetItem on ORIGIN#* and SRC#* (state rows) and MARK#* (when rea
 state), Query on
 SRC#* for first_seen, seed, removed, extract_v and the read record only (QUERY_ATTRIBUTES), Query on BODYQ for
 queued_at only (both always projected), kw-bridge GetItem on DINVITES#* only,
-GetQueueAttributes on the two Discord queues, cloudwatch:GetMetricData and DescribeAlarms (kw-*).
+GetQueueAttributes on the two Discord queues, cloudwatch:GetMetricData and DescribeAlarms (kw-*), and
+DescribeAlarmHistory one alarm at a time (the grant names kw-* alarms only), only for alarms updated in the period.
 """
 
 from __future__ import annotations
 
+import json
 import os
 from collections import Counter
 from datetime import UTC, datetime, timedelta
@@ -56,12 +64,17 @@ from kwcampus.config import DISCORD_QUEUE_URL, KST, NOTICE_SOURCE, PUBLIC_TABLE
 from kwcampus.dispatcher import send_jobs
 from kwcampus.kwnotice.source import NOTICE_HOST
 from kwcampus.obs import NAMESPACE, log, metrics
+from kwcampus.opsalarm import ALARM_PREFIX
 
 # 총동문회 posts about once a month and 총학생회 in bursts (none from 09-09 to 11-07, 2026): longer before they count
 STALE_DAYS = {NOTICE_SOURCE: 3, "kw-job": 7, smallboards.ALUMNI.source: 90, smallboards.COUNCIL.source: 60}
 DEFAULT_STALE_DAYS = 21
 NOT_WATCHED = frozenset({"kw-faq"})  # the FAQ changes rarely and is never announced
 BACKLOG_WARN = 20  # jobs still waiting on kw-discord at 08:40 (nothing is collected overnight)
+# Reading got worse: this many notices expired unread in the period (one or two do when a server's cap runs
+# out), or the page queue's oldest row is a week old (rows live QUEUE_DAYS).
+EXPIRED_WARN = 3
+QUEUE_AGE_WARN_H = 7 * 24
 MAX_NAMES = 5
 EXTRACT_METRICS = ("ExtractOk", "ExtractFail", "ExtractRefused", "ExtractSkippedCap", "DiscordRetries")
 UNREAD = "확인 못 함"
@@ -212,14 +225,59 @@ def invite_counts(bridge, dates: list[str]) -> dict[str, int]:
     return {"period": sum(invites.day_count(bridge, day) for day in dates), "total": invites.totals(bridge)["n"]}
 
 
-def alarms(cw) -> list[str]:
-    names, kwargs = [], {"AlarmNamePrefix": "kw-", "StateValue": "ALARM"}
+def _to_alarm(item: dict) -> bool:
+    """A StateUpdate history item that went into ALARM."""
+    try:
+        return json.loads(item.get("HistoryData") or "")["newState"]["stateValue"] == "ALARM"
+    except (ValueError, KeyError, TypeError):
+        return str(item.get("HistorySummary") or "").endswith("to ALARM")
+
+
+def fired(cw, name: str, start: datetime, end: datetime) -> int:
+    """How many times one alarm went into ALARM in [start, end)."""
+    n, kwargs = 0, {"AlarmName": name, "HistoryItemType": "StateUpdate", "StartDate": start, "EndDate": end,
+                    "MaxRecords": 100}
+    while True:
+        page = cw.describe_alarm_history(**kwargs)
+        n += sum(_to_alarm(item) for item in page.get("AlarmHistoryItems") or [])
+        if not page.get("NextToken"):
+            return n
+        kwargs["NextToken"] = page["NextToken"]
+
+
+def _changed_since(updated, start: datetime) -> bool:
+    """DescribeAlarms' StateUpdatedTimestamp is at or after `start` (an alarm that went into ALARM in the period
+    was updated then); True when it is missing or unreadable, so such an alarm's history is still asked."""
+    try:
+        at = updated if isinstance(updated, datetime) else datetime.fromisoformat(str(updated))
+    except ValueError:
+        return True
+    return (at if at.tzinfo else at.replace(tzinfo=UTC)) >= start
+
+
+def alarms(cw, start: datetime, end: datetime) -> dict[str, int]:
+    """kw-* alarms that fired in the period (how many times), and those still in ALARM with no new firing (0).
+    History is asked one alarm at a time (the role may read the history of kw-* alarms only), and only for
+    alarms whose state was updated since the period began (StateUpdatedTimestamp): the others can't have fired."""
+    states, updated, kwargs = {}, {}, {"AlarmNamePrefix": ALARM_PREFIX}
     while True:
         page = cw.describe_alarms(**kwargs)
-        names += [str(a["AlarmName"]).removeprefix("kw-") for a in page.get("MetricAlarms") or []]
+        for a in page.get("MetricAlarms") or []:
+            states[str(a["AlarmName"])] = str(a.get("StateValue"))
+            updated[str(a["AlarmName"])] = a.get("StateUpdatedTimestamp")
         if not page.get("NextToken"):
-            return sorted(names)
+            break
         kwargs["NextToken"] = page["NextToken"]
+    counts = {name: fired(cw, name, start, end) if _changed_since(updated[name], start) else 0
+              for name in sorted(states)}
+    return {name: n for name, n in counts.items() if n or states[name] == "ALARM"}
+
+
+def alarm_line(counts: dict[str, int]) -> str:
+    """"kw-bridge-5xx 14번, kw-stream-dlq 계속", most firings first; "없음" when none."""
+    items = [f"{name} {f'{n}번' if n else '계속'}" for name, n in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))]
+    more = f" 외 {len(items) - MAX_NAMES}" if len(items) > MAX_NAMES else ""
+    return ", ".join(items[:MAX_NAMES]) + more or "없음"
 
 
 def _names(items: list[str]) -> str:
@@ -238,19 +296,24 @@ def reading_line(b: dict | None, rq: dict | None) -> str:
             f"큐 {rq['queue']}(가장 오래 {rq['oldest_h']}시간) · 못 읽고 만료 {r['expired']} · 다시 읽기 남음 {rest}")
 
 
+def reading_worse(b: dict, rq: dict) -> bool:
+    """EXPIRED_WARN or more notices expired unread in the period, or a page queue row a week old."""
+    return b["read"]["expired"] >= EXPIRED_WARN or rq["oldest_h"] >= QUEUE_AGE_WARN_H
+
+
 def compose(label: str, b: dict | None, x: dict | None, q: dict | None, inv: dict | None,
-            alarm_names: list[str] | None, rq: dict | None = None) -> tuple[str, bool]:
+            alarm_counts: dict[str, int] | None, rq: dict | None = None) -> tuple[str, bool]:
     """(message, whether everything is fine). None for a part that couldn't be read. rq: the page queue; the
-    reading line comes when the boards part carries "read" (boards())."""
+    reading line comes when the boards part carries "read" (boards()). alarm_counts: alarms()."""
     failed = None if x is None else x["ExtractFail"] + x["ExtractRefused"]
     reading = b is not None and "read" in b
     # quiet boards are normal (department boards often go weeks without a post): a count only, never a warning;
-    # a notice whose queue row ran out before it was read is one to look at
+    # reading is one to look at only when it got worse (reading_worse)
     fine = (b is not None and not (b["off"] or b["paused"])
             and failed == 0
             and q is not None and q["dead"] == 0 and q["waiting"] < BACKLOG_WARN
-            and inv is not None and alarm_names == []
-            and (not reading or (rq is not None and b["read"]["expired"] == 0)))
+            and inv is not None and alarm_counts == {}
+            and (not reading or (rq is not None and not reading_worse(b, rq))))
     if fine:
         first = f"✅ {label} 이상 없음 · 새 공지 {b['new']} · 초대 {inv['period']}"
         return (first + f"\n읽기: {reading_line(b, rq)}" if reading else first), True
@@ -266,7 +329,7 @@ def compose(label: str, b: dict | None, x: dict | None, q: dict | None, inv: dic
                                f"대기 {q['waiting']} · 실패 {q['dead']}"
                                + ("" if x is None else f" · 재시도 {x['DiscordRetries']}")))
     lines.append("- 초대: " + (UNREAD if inv is None else f"{inv['period']} (전체 {inv['total']})"))
-    lines.append("- 알람: " + (UNREAD if alarm_names is None else ", ".join(alarm_names) or "없음"))
+    lines.append("- 알람: " + (UNREAD if alarm_counts is None else alarm_line(alarm_counts)))
     return "\n".join(lines), False
 
 
@@ -284,12 +347,12 @@ def run(now: datetime, public, bridge, cw, sqs) -> dict[str, object]:
     x = _part("metrics", lambda: metric_sums(cw, start, end))
     q = _part("queues", lambda: queues(sqs))
     inv = _part("invites", lambda: invite_counts(bridge, dates))
-    alarm_names = _part("alarms", lambda: alarms(cw))
+    alarm_counts = _part("alarms", lambda: alarms(cw, start, end))
     rq = _part("page_queue", lambda: queue_health(public, now))
     swept = _part("sweep", lambda: sweep.remaining(public) or "never")  # its own part: it can't hide the queue's
     if rq is not None:
         rq = {**rq, "sweep": None if swept == "never" else swept if swept is not None else "unread"}
-    text, fine = compose(label, b, x, q, inv, alarm_names, rq)
+    text, fine = compose(label, b, x, q, inv, alarm_counts, rq)
     if b is not None and rq is not None:
         r = b["read"]
         metrics(DigestReadNew=b["new"], DigestReadDone=r["done"], DigestReadPartial=r["partial"],
@@ -297,8 +360,8 @@ def run(now: datetime, public, bridge, cw, sqs) -> dict[str, object]:
                 DigestPageQueue=rq["queue"], DigestPageQueueOldestHours=rq["oldest_h"])
     today = now.astimezone(KST).date().isoformat()
     send_jobs(sqs, [{"action": "ops", "channel": "ops", "content": text, "id": f"digest|{today}"}])
-    unread = sum(part is None for part in (b, x, q, inv, alarm_names, rq))
-    log("ops_digest", fine=fine, unread=unread, alarms=len(alarm_names or []))
+    unread = sum(part is None for part in (b, x, q, inv, alarm_counts, rq))
+    log("ops_digest", fine=fine, unread=unread, alarms=sum((alarm_counts or {}).values()))
     metrics(OpsDigestFine=int(fine))
     return {"status": "ok", "fine": fine, "unread": unread}
 

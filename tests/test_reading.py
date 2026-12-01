@@ -89,12 +89,17 @@ def requeue(table, key=KEY):
 
 
 def leave_spare(table, at: datetime, origin: str = "www.kw.ac.kr", spare: int = 1, cap: int | None = None) -> None:
-    """The server's count for the day so that `spare` requests are left after what the list runs keep."""
+    """The server's count for the day so that `spare` requests are left for page reads: in its body pool where
+    it has one, else after what the list runs keep."""
     page = extract.page_for_host(origin)
+    day = at.astimezone(KST).strftime("%Y-%m-%d")
+    if page and page.body_cap:
+        table.put_item(Item={"PK": f"ORIGIN#{origin}", "SK": "STATE", "body_day": day,
+                             "body_day_count": page.body_cap - spare})
+        return
     reserve = extract._reserve(page, at) if page else 0
     count = (cap if cap is not None else page.daily_cap) - spare - reserve
-    table.put_item(Item={"PK": f"ORIGIN#{origin}", "SK": "STATE", "day": at.astimezone(KST).strftime("%Y-%m-%d"),
-                         "day_count": count})
+    table.put_item(Item={"PK": f"ORIGIN#{origin}", "SK": "STATE", "day": day, "day_count": count})
 
 
 # --- every channel, and a record of why when there is nothing to read ------------------------------------
@@ -452,13 +457,14 @@ def test_backfill_dry_run_prints_a_plan_per_server(aws, monkeypatch, capsys):
     assert admin.main(["extract-backfill", "--incomplete"]) == 0
     out = capsys.readouterr().out
     assert "candidates=2 why={'no_facts': 1, 'partial': 1}" in out
-    assert "  61.111.8.4: notices=1 requests_at_most=9 spare_today=32" in out  # no record: the caps
-    assert "  www.kw.ac.kr: notices=1 requests_at_most=6 spare_today=43" in out  # its page, the 3 images found, 2
+    # spare_today: the body pools (config.BODY_DAILY_EXTRA), untouched today
+    assert "  61.111.8.4: notices=1 requests_at_most=9 spare_today=16" in out  # no record: the caps
+    assert "  www.kw.ac.kr: notices=1 requests_at_most=6 spare_today=40" in out  # its page, the 3 images found, 2
     assert "dry run: nothing read or written" in out
 
 
 def test_the_daily_model_cap_default_and_ssm():
-    assert extract.DEFAULT_CAP == 40 and extract.CAP_PARAM == "/kw/collector/extract-daily-cap"
+    assert extract.DEFAULT_CAP == 80 and extract.CAP_PARAM == "/kw/collector/extract-daily-cap"
 
 
 def test_requests_stay_within_each_servers_gate(aws):
@@ -469,11 +475,12 @@ def test_requests_stay_within_each_servers_gate(aws):
     store.upsert(table, notice("kw-notice", 1001, "academic", WWW_URL))
     store.upsert(table, notice("kw-notice", 1002, "academic", other))
     leave_spare(table, NOW, spare=2)  # the page and its poster, nothing more today
-    before = int(politeness.state(table, "www.kw.ac.kr")["day_count"])
+    before = int(politeness.state(table, "www.kw.ac.kr")["body_day_count"])
     out = run(table, NOW, {WWW_URL: WWW_PAGE, other: WWW_PAGE}, [(POSTER_A, PNG)])
     assert out == {"status": "ok", "extracted": 1} and len(queue(table)) == 1  # the other one waits its turn
-    assert int(politeness.state(table, "www.kw.ac.kr")["day_count"]) == before + 2
+    assert int(politeness.state(table, "www.kw.ac.kr")["body_day_count"]) == before + 2
     out = run(table, NOW + timedelta(minutes=20), {WWW_URL: WWW_PAGE, other: WWW_PAGE}, [(POSTER_A, PNG)])
     assert out == {"status": "ok", "no_spare": 1} and len(queue(table)) == 1  # nothing to spare: not even its page
-    assert int(politeness.state(table, "www.kw.ac.kr")["day_count"]) == before + 2
+    state = politeness.state(table, "www.kw.ac.kr")
+    assert int(state["body_day_count"]) == before + 2 and "day_count" not in state  # the list pool untouched
     assert date(2026, 11, 7) == NOW.astimezone(KST).date() and NOW.tzinfo is UTC

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 
 import boto3
 import pytest
@@ -16,10 +16,26 @@ MONDAY = datetime(2026, 11, 9, 8, 40, tzinfo=KST)  # covers Friday 11/6 to Sunda
 MEMBER = "123456789012345678"
 
 
+def went(old: str, new: str, summary: bool = False) -> dict:
+    """One StateUpdate history item, as DescribeAlarmHistory gives it."""
+    if summary:  # no HistoryData: the summary line alone
+        return {"HistoryItemType": "StateUpdate", "HistorySummary": f"Alarm updated from {old} to {new}"}
+    return {"HistoryItemType": "StateUpdate", "HistorySummary": f"Alarm updated from {old} to {new}",
+            "HistoryData": json.dumps({"version": "1.0", "oldState": {"stateValue": old},
+                                       "newState": {"stateValue": new}})}
+
+
 class FakeCloudWatch:
-    def __init__(self, sums: dict[str, int] | None = None, alarms: list[str] = (), fail: bool = False):
-        self.sums, self.alarm_names, self.fail = sums or {}, list(alarms), fail
+    """fired: how many times each alarm went OK → ALARM (and back) in the period; in_alarm: alarms in ALARM now.
+    kw-quiet is there too, never firing."""
+
+    def __init__(self, sums: dict[str, int] | None = None, fired: dict[str, int] | None = None,
+                 in_alarm: tuple[str, ...] = (), fail: bool = False, updated: dict[str, object] | None = None):
+        self.sums, self.fired, self.in_alarm, self.fail = sums or {}, fired or {}, set(in_alarm), fail
+        # StateUpdatedTimestamp: an alarm that fired was updated in the period, the others long before
+        self.updated = updated or {}
         self.asked: list[dict] = []
+        self.history_asked: list[dict] = []
 
     def get_metric_data(self, **kwargs):
         if self.fail:
@@ -33,8 +49,22 @@ class FakeCloudWatch:
     def describe_alarms(self, **kwargs):
         if self.fail:
             raise RuntimeError("cloudwatch down")
-        assert kwargs["AlarmNamePrefix"] == "kw-" and kwargs["StateValue"] == "ALARM"
-        return {"MetricAlarms": [{"AlarmName": f"kw-{n}"} for n in self.alarm_names]}
+        assert kwargs == {"AlarmNamePrefix": "kw-"}  # every state: one stuck in ALARM still counts
+        names = sorted({*self.fired, *self.in_alarm, "kw-quiet"})
+        long_ago = datetime(2026, 1, 1, tzinfo=UTC)
+        return {"MetricAlarms": [{"AlarmName": n, "StateValue": "ALARM" if n in self.in_alarm else "OK",
+                                  **({"StateUpdatedTimestamp": self.updated.get(n, TUESDAY - timedelta(hours=12)
+                                                                                if n in self.fired else long_ago)}
+                                     if self.updated.get(n, "") is not None else {})}
+                                 for n in names]}
+
+    def describe_alarm_history(self, **kwargs):
+        self.history_asked.append(kwargs)
+        assert kwargs["HistoryItemType"] == "StateUpdate" and kwargs["AlarmName"].startswith("kw-")
+        items = []
+        for _ in range(self.fired.get(kwargs["AlarmName"], 0)):
+            items += [went("ALARM", "OK"), went("OK", "ALARM")]
+        return {"AlarmHistoryItems": items}
 
 
 @pytest.fixture
@@ -138,7 +168,7 @@ def test_problems_get_a_short_report_with_counts_and_names_only(ops):
     ops["sqs"].send_message(QueueUrl=ops["dlq"], MessageBody="{}")
     invites.issue(ops["bridge"], MEMBER, "https://bridge.example.com", now=int((now - timedelta(days=1)).timestamp()))
     cw = FakeCloudWatch({"ExtractOk": 5, "ExtractFail": 2, "ExtractRefused": 1, "ExtractSkippedCap": 0,
-                         "DiscordRetries": 4}, alarms=["discord-dlq", "collector-needs-human"])
+                         "DiscordRetries": 4}, fired={"kw-discord-dlq": 2, "kw-collector-needs-human": 5})
     out = opsdigest.run(now, public, ops["bridge"], cw, ops["sqs"])
     assert out["fine"] is False
     [job] = posted(ops)
@@ -153,7 +183,7 @@ def test_problems_get_a_short_report_with_counts_and_names_only(ops):
          "다시 읽기 남음 미집계"),
         "- 디스코드: 대기 0 · 실패 1 · 재시도 4",
         "- 초대: 1 (전체 1)",
-        "- 알람: collector-needs-human, discord-dlq",
+        "- 알람: kw-collector-needs-human 5번, kw-discord-dlq 2번",
     ]
     assert "홍길동" not in text and MEMBER not in text and len(text) < 2000
 
@@ -175,14 +205,14 @@ def test_a_backlog_is_worth_a_look(ops):
         ops["sqs"].send_message(QueueUrl=ops["queue"], MessageBody=json.dumps({"n": i}))
     text, fine = opsdigest.compose("어제", {"off": [], "paused": [], "stale": 0, "new": 1},
                                    dict.fromkeys(opsdigest.EXTRACT_METRICS, 0),
-                                   opsdigest.queues(ops["sqs"]), {"period": 0, "total": 0}, [])
+                                   opsdigest.queues(ops["sqs"]), {"period": 0, "total": 0}, {})
     assert not fine and f"- 디스코드: 대기 {opsdigest.BACKLOG_WARN} · 실패 0 · 재시도 0" in text
 
 
 def test_long_name_lists_are_cut():
     text, _ = opsdigest.compose("어제", {"off": [f"dept-{i}" for i in range(8)], "paused": [], "stale": 0, "new": 0},
                                 dict.fromkeys(opsdigest.EXTRACT_METRICS, 0), {"waiting": 0, "dead": 0},
-                                {"period": 0, "total": 0}, [])
+                                {"period": 0, "total": 0}, {})
     assert "꺼짐 8 (dept-0, dept-1, dept-2, dept-3, dept-4 외 3)" in text
 
 
@@ -231,7 +261,7 @@ def test_quiet_boards_alone_are_not_a_warning():
     text, fine = opsdigest.compose("어제", {"off": [], "paused": [], "stale": 29, "new": 13},
                                    {"ExtractOk": 0, "ExtractFail": 0, "ExtractRefused": 0, "ExtractSkippedCap": 0,
                                     "DiscordRetries": 0},
-                                   {"waiting": 0, "dead": 0}, {"period": 0, "total": 7}, [])
+                                   {"waiting": 0, "dead": 0}, {"period": 0, "total": 7}, {})
     assert fine and text.startswith("✅ 어제 이상 없음")
 
 
@@ -245,8 +275,8 @@ def test_a_freshly_seeded_board_is_not_taken_for_a_live_one(ops):
 
 
 def test_reading_health_counts_new_notices_by_how_they_were_read(ops, monkeypatch):
-    """Done, partial, pending (no record yet, or a retry planned), title only; the queue and its oldest row; a
-    notice whose queue row ran out unread makes the day worth a look."""
+    """Done, partial, pending (no record yet, or a retry planned), title only; the queue and its oldest row; one
+    notice whose queue row ran out unread is counted, but alone isn't worth a look (reading_worse)."""
     public, now = ops["public"], TUESDAY
     public.put_item(Item={"PK": "MARK#read-records", "SK": "SINCE",  # read records began a month ago
                           "at": int((TUESDAY - timedelta(days=30)).timestamp())})
@@ -269,11 +299,11 @@ def test_reading_health_counts_new_notices_by_how_they_were_read(ops, monkeypatc
     public.put_item(Item={"PK": "BODYQ", "SK": "SRC#kw-notice|N#14", "queued_at": int((now - timedelta(hours=5)).timestamp()),
                           "text": "never read by the digest"})
     out = opsdigest.run(now, public, ops["bridge"], FakeCloudWatch(), ops["sqs"])
-    assert out["fine"] is False
+    assert out["fine"] is True
     [job] = posted(ops)
     watched = len([s for s in public_data.SOURCES if s not in opsdigest.NOT_WATCHED])
-    line = next(x for x in job["content"].splitlines() if x.startswith("- 읽기 상태"))
-    assert line == (f"- 읽기 상태: 새 {watched + 7} · 완료 3 · 일부 2 · 대기 {watched + 1} · 제목만 1 · "
+    line = next(x for x in job["content"].splitlines() if x.startswith("읽기:"))
+    assert line == (f"읽기: 새 {watched + 7} · 완료 3 · 일부 2 · 대기 {watched + 1} · 제목만 1 · "
                     "큐 1(가장 오래 5시간) · 못 읽고 만료 1 · 다시 읽기 남음 미집계")
     assert opsdigest.queue_health(public, now) == {"queue": 1, "oldest_h": 5}
 
@@ -313,6 +343,8 @@ def test_expired_counts_only_after_read_records_began_and_never_without_them(ops
     extract.mark_reads(public, now)  # later ones never move it
     assert extract.reads_since(public) == int((now - timedelta(days=20)).timestamp())
     assert opsdigest._seen(public, "kw-notice", start, end, extract.reads_since(public))[2]["expired"] == 1
+    for post in ("32", "33"):  # EXPIRED_WARN of them: reading got worse
+        public.put_item(Item={"PK": "SRC#kw-notice", "SK": f"N#{post}", "seed": False, "first_seen": seen})
     assert opsdigest.run(now, public, ops["bridge"], FakeCloudWatch(), ops["sqs"])["fine"] is False
 
 
@@ -325,3 +357,89 @@ def test_a_retry_that_never_came_is_partial_not_pending(ops):
     _, _, read = opsdigest._seen(public, "kw-notice", int((now - timedelta(days=1)).timestamp()), int(now.timestamp()),
                                  None, now.timestamp())
     assert (read["pending"], read["partial"]) == (1, 1)
+
+
+# --- alarms in the digest: what fired in the period ------------------------------------------------------
+
+def test_the_digest_counts_alarms_that_fired_in_the_period_not_just_those_on_now(ops):
+    """A flapping alarm is OK again by 08:40: the history still shows it, one alarm at a time over the period."""
+    healthy(ops["public"], TUESDAY)
+    cw = FakeCloudWatch(fired={"kw-bridge-5xx": 14, "kw-bridge-errors": 12}, in_alarm=("kw-stream-dlq",))
+    out = opsdigest.run(TUESDAY, ops["public"], ops["bridge"], cw, ops["sqs"])
+    assert out["fine"] is False
+    [job] = posted(ops)
+    assert job["content"].splitlines()[0] == "⚠️ 어제 확인할 게 있어요"
+    assert "- 알람: kw-bridge-5xx 14번, kw-bridge-errors 12번, kw-stream-dlq 계속" in job["content"].splitlines()
+    # history only for alarms updated since the period began: kw-stream-dlq (in ALARM for days) and kw-quiet not
+    assert {a["AlarmName"] for a in cw.history_asked} == {"kw-bridge-5xx", "kw-bridge-errors"}
+    assert {(a["StartDate"], a["EndDate"]) for a in cw.history_asked} == {
+        (datetime(2026, 11, 9, tzinfo=KST), datetime(2026, 11, 10, tzinfo=KST))}
+
+
+def test_alarm_history_is_asked_only_for_alarms_updated_in_the_period():
+    start, end = datetime(2026, 11, 9, tzinfo=KST), datetime(2026, 11, 10, tzinfo=KST)
+    cw = FakeCloudWatch(fired={"kw-bridge-5xx": 2}, in_alarm=("kw-stream-dlq", "kw-odd"), updated={
+        "kw-stream-dlq": start - timedelta(seconds=1),  # went into ALARM just before the period: still on
+        "kw-quiet": None,  # no timestamp: asked, to be safe
+        "kw-odd": "2026-11-09T03:00:00+00:00",  # a string, and naive or not, read as a time
+        "kw-later": end + timedelta(hours=8)})  # changed after the period (this morning): it may have fired in it
+    cw.fired["kw-later"] = 1
+    assert opsdigest.alarms(cw, start, end) == {"kw-bridge-5xx": 2, "kw-stream-dlq": 0, "kw-odd": 0, "kw-later": 1}
+    assert sorted(a["AlarmName"] for a in cw.history_asked) == ["kw-bridge-5xx", "kw-later", "kw-odd", "kw-quiet"]
+
+
+def test_no_alarm_fired_is_none_and_fine(ops):
+    healthy(ops["public"], TUESDAY)
+    assert opsdigest.run(TUESDAY, ops["public"], ops["bridge"], FakeCloudWatch(), ops["sqs"])["fine"] is True
+    assert opsdigest.alarm_line({}) == "없음"
+
+
+def test_fired_reads_every_page_and_counts_only_moves_into_alarm():
+    pages = [{"AlarmHistoryItems": [went("OK", "ALARM"), went("ALARM", "OK"), went("OK", "INSUFFICIENT_DATA")],
+              "NextToken": "2"},
+             {"AlarmHistoryItems": [went("INSUFFICIENT_DATA", "ALARM", summary=True), {"HistoryItemType": "StateUpdate"}]}]
+
+    asked = []
+
+    class Paged:
+        def describe_alarm_history(self, **kwargs):
+            asked.append(kwargs.get("NextToken"))
+            return pages.pop(0)
+
+    assert opsdigest.fired(Paged(), "kw-bridge-5xx", TUESDAY - timedelta(days=1), TUESDAY) == 2
+    assert asked == [None, "2"]
+
+
+def test_alarm_line_puts_the_noisiest_first_and_cuts_long_lists():
+    counts = {f"kw-a{i}": i for i in range(1, 8)}
+    assert opsdigest.alarm_line(counts) == "kw-a7 7번, kw-a6 6번, kw-a5 5번, kw-a4 4번, kw-a3 3번 외 2"
+
+
+# --- ⚠️ only when reading got worse ----------------------------------------------------------------------
+
+def _compose(expired: int, oldest_h: int):
+    b = {"off": [], "paused": [], "stale": 0, "new": 5,
+         "read": {"done": 3, "partial": 0, "pending": 2, "title": 0, "expired": expired}}
+    return opsdigest.compose("어제", b, dict.fromkeys(opsdigest.EXTRACT_METRICS, 0), {"waiting": 0, "dead": 0},
+                             {"period": 1, "total": 9}, {}, {"queue": 4, "oldest_h": oldest_h, "sweep": (10, True)})
+
+
+def test_reading_is_an_info_line_until_it_gets_worse():
+    text, fine = _compose(expired=opsdigest.EXPIRED_WARN - 1, oldest_h=opsdigest.QUEUE_AGE_WARN_H - 1)
+    assert fine and text.splitlines() == [
+        "✅ 어제 이상 없음 · 새 공지 5 · 초대 1",
+        (f"읽기: 새 5 · 완료 3 · 일부 0 · 대기 2 · 제목만 0 · 큐 4(가장 오래 {opsdigest.QUEUE_AGE_WARN_H - 1}시간) · "
+         f"못 읽고 만료 {opsdigest.EXPIRED_WARN - 1} · 다시 읽기 남음 10")]
+    text, fine = _compose(expired=opsdigest.EXPIRED_WARN, oldest_h=0)
+    assert not fine and text.startswith("⚠️") and f"못 읽고 만료 {opsdigest.EXPIRED_WARN}" in text
+    text, fine = _compose(expired=0, oldest_h=opsdigest.QUEUE_AGE_WARN_H)  # a queue row a week old
+    assert not fine and text.startswith("⚠️")
+    assert (opsdigest.EXPIRED_WARN, opsdigest.QUEUE_AGE_WARN_H) == (3, 168)
+
+
+def test_an_unread_page_queue_is_still_worth_a_look():
+    b = {"off": [], "paused": [], "stale": 0, "new": 5,
+         "read": {"done": 5, "partial": 0, "pending": 0, "title": 0, "expired": 0}}
+    text, fine = opsdigest.compose("어제", b, dict.fromkeys(opsdigest.EXTRACT_METRICS, 0), {"waiting": 0, "dead": 0},
+                                   {"period": 0, "total": 0}, {}, None)
+    assert not fine and f"- 읽기 상태: {opsdigest.UNREAD}" in text

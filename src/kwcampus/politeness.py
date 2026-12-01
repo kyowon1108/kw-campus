@@ -2,7 +2,9 @@
 
 One item per origin (server IP group) holds when the next request is allowed, the
 current cool-down, and today's request count. Updates use an optimistic version check,
-so two overlapping runs can never both get a permit.
+so two overlapping runs can never both get a permit. Page reads (pool "body") count
+apart from the list requests, under their own cap (config.BODY_DAILY_EXTRA); the gap
+between requests, the cool-down and the off switch stay one per server for both.
 
 What a failed request does depends on what it says about the server:
 - hard blocks (403, 429, a real challenge page) cool the whole origin down, 30 min doubling up to
@@ -78,11 +80,23 @@ def state(table, origin: str) -> dict:
     return table.get_item(Key=_key(origin), ConsistentRead=True).get("Item") or {}
 
 
+# Each pool's KST day and count on the gate item: the list requests (None) and the page reads ("body").
+_POOLS: dict[str | None, tuple[str, str]] = {None: ("day", "day_count"), "body": ("body_day", "body_day_count")}
+
+
+def day_count(item: dict, now: datetime, pool: str | None = None) -> int:
+    """Requests of this pool made today (KST) per a gate item (state())."""
+    day, count = _POOLS[pool]
+    return int(item.get(count, 0)) if item.get(day) == now.astimezone(KST).strftime("%Y-%m-%d") else 0
+
+
 def acquire(table, origin: str, now: datetime, daily_cap: int, by: str | None = None,
-            interval: timedelta | None = None) -> Permit:
+            interval: timedelta | None = None, pool: str | None = None) -> Permit:
     """`now` is the time of the request about to be made. `by` records who took the permit. `interval`
     (default MIN_INTERVAL) is how long the next request to this server waits; only an operator's
-    backfill run and a page run's notice images and files (ASSET_GAP_S, then rest) pass a shorter one."""
+    backfill run and a page run's notice images and files (ASSET_GAP_S, then rest) pass a shorter one.
+    `pool` "body" (page reads) counts against its own day count and `daily_cap`, never the list requests'."""
+    day_key, count_key = _POOLS[pool]
     item = state(table, origin)
     if item.get("disabled"):
         log("origin_disabled", origin=origin)
@@ -93,14 +107,14 @@ def acquire(table, origin: str, now: datetime, daily_cap: int, by: str | None = 
     if int(item.get("next_at", 0)) > _ts(now):
         return Permit(False, "too_soon")
     today = now.astimezone(KST).strftime("%Y-%m-%d")
-    count = int(item.get("day_count", 0)) if item.get("day") == today else 0
+    count = day_count(item, now, pool)
     if count >= daily_cap:
         return Permit(False, "daily_cap")
 
     version = int(item.get("ver", 0))
     values = {":next": _ts(now + (interval or MIN_INTERVAL)), ":day": today, ":count": count + 1, ":ver": version,
               ":newver": version + 1, ":now": _ts(now), ":false": False}
-    update = "SET next_at = :next, #day = :day, day_count = :count, ver = :newver"
+    update = "SET next_at = :next, #day = :day, #count = :count, ver = :newver"
     if by:
         update += ", last_by = :by"
         values[":by"] = by
@@ -114,7 +128,7 @@ def acquire(table, origin: str, now: datetime, daily_cap: int, by: str | None = 
                 "AND (attribute_not_exists(cooldown_until) OR cooldown_until <= :now) "
                 "AND (attribute_not_exists(disabled) OR disabled = :false)"
             ),
-            ExpressionAttributeNames={"#day": "day"},
+            ExpressionAttributeNames={"#day": day_key, "#count": count_key},
             ExpressionAttributeValues=values,
         )
     except ClientError as e:
@@ -303,6 +317,7 @@ ROBOTS: dict[str, RobotsCheck] = {
     "kwlaw.kw.ac.kr": RobotsCheck("2026-11-06", _NO_FILE),
     "kwgame.kw.ac.kr": RobotsCheck("2026-11-06", _NO_FILE),
     "kwsports.kw.ac.kr": RobotsCheck("2026-11-06", _NO_FILE),
+    "kwsee.kw.ac.kr": RobotsCheck("2026-12-01", _NO_FILE),
     "ingenium.kw.ac.kr": RobotsCheck("2026-11-06", "User-agent: * / Allow: /"),
     "liberal.kw.ac.kr": RobotsCheck("2026-11-07", "User-agent: * / Allow: /"),
     "semi.kw.ac.kr": RobotsCheck("2026-11-07", "User-agent: * / Allow: /"),
@@ -311,6 +326,9 @@ ROBOTS: dict[str, RobotsCheck] = {
     # E4
     "chemng.kw.ac.kr": RobotsCheck("2026-11-06", _NO_FILE),
     "sports.kw.ac.kr": RobotsCheck("2026-11-06", "User-agent: * / Allow: /"),
+    # E5: no "User-agent: *" group; Disallow: / only for Googlebot-Image, bingbot, ZoominfoBot, SemrushBot,
+    # DotBot and AhrefsBot (Yeti and NaverBot allowed)
+    "chem.kw.ac.kr": RobotsCheck("2026-12-01", "no User-agent: * rules (six named bots disallowed)"),
     # smallboards.py, each its own server: 총동문회 (www.kwuaa.com, the same server as http-only
     # dongmoon.kw.ac.kr, whose robots.txt is a 404 too), 총학생회, and 현장실습지원팀, whose robots.txt allows
     # /index.do only: its notice pages (/home/notice/view.do) are linked, never fetched.

@@ -163,8 +163,9 @@ def council_posts(html: str) -> list[dict]:
 
 
 def parse_council(html: str, board: SmallBoard, today: date | None = None) -> list[NoticeSummary]:
-    """id, title, publishedAt (else createdAt), isPinned, attachments of every post. The text, thumbnail and
-    links are not stored on the notice (council_reading puts the masked text on its queue row)."""
+    """id, title, publishedAt (else createdAt), isPinned, attachments of every post. The text and links are
+    not stored on the notice (council_reading puts the masked text on its queue row); the poster's address on
+    THUMB_HOST is (collect, for the Discord embed's thumbnail), when the notice is first stored."""
     out = []
     for post in council_posts(html):
         title = redact_text(" ".join(str(post.get("title") or "").split()))[:300]
@@ -303,7 +304,10 @@ def _collect_board(board: SmallBoard, now: datetime, table, fetch, clock, time_l
         twin = old is None and (store.title_key(record.title), record.posted_date.isoformat()) in known
         counts["twins"] += twin
         quiet = not seeded or churn or twin or not (newer or today - record.posted_date <= NEW_POST_WINDOW)
-        outcome = store.upsert(table, store.notice_item(board.source, record, now, seed=quiet))
+        item = store.notice_item(board.source, record, now, seed=quiet)
+        if board.kind == "nextjs" and (thumb := council_reading(extras.get(str(record.duid)) or {})["thumb"]):
+            item["thumb"] = thumb  # the poster's address on the council's own storage, for the Discord embed
+        outcome = store.upsert(table, item)
         counts[outcome] += 1
         if board.kind == "nextjs" and outcome != "unchanged" and str(record.duid) in extras:
             store.queue_extra(table, store.notice_item(board.source, record, now, seed=quiet),

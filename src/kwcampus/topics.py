@@ -27,7 +27,7 @@ TOPICS: tuple[Topic, ...] = (
     Topic("career", "취업", "취업 알림"),
     Topic("international", "국제", "국제 알림"),
     Topic("general", "일반 (봉사·학생 등)", "일반 공지 알림"),
-    # colleges; which board belongs to which is routing.COLLEGE_OF
+    # colleges; which board belongs to which is each board's row (deptboards.BOARDS, wixfeeds.FEEDS)
     Topic("ei", "전자정보공과대학", "전자정보공과대학 알림", college=True),
     Topic("aicon", "인공지능융합대학", "인공지능융합대학 알림", college=True),
     Topic("eng", "공과대학", "공과대학 알림", college=True),

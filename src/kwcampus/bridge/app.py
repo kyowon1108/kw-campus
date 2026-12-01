@@ -10,6 +10,10 @@ short-lived kw_pair cookie (/connect/claim), so the /oauth/authorize page that o
 adds the connector can approve with one click; typing the code still works from another device. The
 password never leaves the PC. Each approval is a grant (store.GRANT_TTL, about one semester) that the
 PC can list (/device/grants) and end (/device/revoke); unlinking the PC ends all of them.
+
+build_app routes (the MCP app, the public API under /c/<token>/, the custom routes) and leaves the request
+log and the deadline to requestlog.wrap: every HTTP request logs one "http" line and is cut at
+requestlog.REQUEST_DEADLINE_S; an agent request's wait ends before that (requestlog.time_left).
 """
 
 from __future__ import annotations
@@ -63,7 +67,15 @@ from starlette.responses import (
 )
 
 from kwcampus import invites, params, public_data, public_http
-from kwcampus.bridge import crypto, install, notice_reader, shapes, signing, store
+from kwcampus.bridge import (
+    crypto,
+    install,
+    notice_reader,
+    requestlog,
+    shapes,
+    signing,
+    store,
+)
 from kwcampus.config import KST, NOTICE_SOURCE
 from kwcampus.obs import log, metrics
 from kwcampus.routing import CATEGORY_LABEL
@@ -79,6 +91,8 @@ SCOPE = "klas.read"
 ACCESS_TTL = 3600
 REFRESH_GRACE_S = 60  # a just-used refresh token still works this long (lost response, parallel refresh)
 SNAPSHOT_WAIT_S = 22
+AGENT_WAIT_MARGIN_S = 1.5  # an agent wait ends this long before the request deadline (requestlog)
+AGENT_MIN_LEFT_S = 3.0  # with less of the request left, nothing goes to the PC: it could not answer in time
 SNAPSHOT_CACHE_S = 60
 POLL_FIRST_S, POLL_MAX_S = 0.25, 1.0  # result polling backs off: each poll is a DynamoDB write
 MAX_INFLIGHT = 3  # agent requests one PC may have open at once
@@ -353,6 +367,11 @@ async def _agent_request(uid: str, payload: dict, need_version: int = 1) -> dict
     if not conn:
         _outcome("AgentOutcomeOffline")
         raise ToolError(_PC_OFF)
+    request_left = requestlog.time_left()
+    if request_left is not None and request_left < AGENT_MIN_LEFT_S:
+        # too late in the request: no rate slot, in-flight slot, result slot or command spent on it
+        _outcome("AgentOutcomeTimeout")
+        raise ToolError(_PC_SLOW)
     if not store.count_request(t, uid, MAX_CALLS_PER_MINUTE):
         _outcome("AgentOutcomeBusy")
         raise ToolError(f"이 PC에 1분 동안 보낼 수 있는 요청({MAX_CALLS_PER_MINUTE}개)을 넘었습니다. 1분 뒤 다시 시도해 주세요.")
@@ -368,11 +387,23 @@ async def _agent_request(uid: str, payload: dict, need_version: int = 1) -> dict
             store.remove_connection(t, conn)
             _outcome("AgentOutcomeOffline")
             raise ToolError(_PC_DROPPED)
-        deadline, delay, item = time.monotonic() + SNAPSHOT_WAIT_S, POLL_FIRST_S, None
-        while item is None and (left := deadline - time.monotonic()) > 0:
-            await asyncio.sleep(min(delay, left))
-            delay = min(delay * 1.5, POLL_MAX_S)
-            item = store.take_result(t, request_id)
+        # the wait ends before the request's own deadline, so the student hears the PC was slow
+        wait, request_left = SNAPSHOT_WAIT_S, requestlog.time_left()
+        if request_left is not None:
+            wait = min(wait, request_left - AGENT_WAIT_MARGIN_S)
+        deadline, delay, item = time.monotonic() + wait, POLL_FIRST_S, None
+        try:
+            while item is None and (left := deadline - time.monotonic()) > 0:
+                await asyncio.sleep(min(delay, left))
+                delay = min(delay * 1.5, POLL_MAX_S)
+                item = store.take_result(t, request_id)
+        except asyncio.CancelledError:  # cut at the request deadline all the same: shut the slot, count it
+            try:
+                store.take_result(t, request_id, close=True)
+                _outcome("AgentOutcomeTimeout")
+            except Exception as e:  # noqa: BLE001 - the cancellation must go on whatever this cleanup hit
+                log("agent_cancel_cleanup_failed", error=e.__class__.__name__)
+            raise
         if item is None:  # one last look that also shuts the slot, so nothing lands unread after it
             item = store.take_result(t, request_id, close=True)
         if item is None:
@@ -652,7 +683,8 @@ async def my_notices(days: int = 7) -> dict[str, Any]:
         # in this request's memory, so only my department's and my college's boards are read, before
         # the limit: other boards' posts can't push mine out. Then kw-mcp's own filter and notes.
         college = COLLEGE_OF_DEPARTMENT.get(department)
-        mine = frozenset(cid for cid in public_data.DEPARTMENT_IDS if CATEGORY_LABEL.get(cid) in (department, college))
+        mine = frozenset(cid for cid in public_data.DEPARTMENT_IDS
+                         if {CATEGORY_LABEL.get(cid), public_data.DEPARTMENT_OF[cid]} & {department, college})
         rows = pub.read("학과 공지", [], lambda: public_data.latest(
             public_http._table(), mine, public_data.DEPARTMENT_LIMIT, since=date.fromisoformat(since),
             max_limit=public_data.DEPARTMENT_LIMIT)) if mine else []
@@ -1584,14 +1616,13 @@ async def healthz(request: Request) -> Response:
 # personal connector and the public data the Claude Desktop extension (.mcpb) reads.
 _public_api = public_http.build_app()
 
-
 def build_app():
     inner = mcp.streamable_http_app(
         streamable_http_path="/mcp", json_response=True, stateless_http=True,
         transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
     )
 
-    async def app(scope, receive, send):
+    async def route(scope, receive, send):
         if scope["type"] == "http":
             _sweep_snap()
         if scope["type"] == "http" and scope["path"].startswith("/c/"):
@@ -1606,7 +1637,7 @@ def build_app():
             return
         await inner(scope, receive, send)
 
-    return app
+    return requestlog.wrap(route)
 
 
 app = build_app()
