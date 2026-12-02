@@ -1,3 +1,4 @@
+import json
 import sys
 from pathlib import Path
 
@@ -606,3 +607,24 @@ def test_collector_heartbeat_alarms_on_two_weekday_daytime_hours_without_list_re
     import kw_campus_stack
 
     assert kw_campus_stack.COLLECT_SCHEDULE == "cron(0/20 9-18 ? * MON-FRI *)"
+
+
+def test_one_dashboard_inside_the_free_tier_with_every_alarm(tmp_path):
+    t = template(tmp_path)
+    (dashboard,) = t.find_resources("AWS::CloudWatch::Dashboard").values()
+    assert dashboard["Properties"]["DashboardName"] == "kw-campus"
+    parts = dashboard["Properties"]["DashboardBody"]["Fn::Join"][1]
+    body = json.loads("".join(p if isinstance(p, str) else "TOKEN" for p in parts))
+    graphs = [w["properties"] for w in body["widgets"] if w["type"] == "metric"]
+    metrics = [m for g in graphs for m in g["metrics"]]
+    assert 30 <= len(metrics) < 50
+    names = {m[1] for m in metrics}
+    assert {"Invocations", "Errors", "Duration", "ConcurrentExecutions", "Count", "4xx", "5xx", "Latency",
+            "BridgeDeadline", "AgentOutcomeOk", "AgentOutcomeTimeout", "AgentOutcomeOffline", "AgentOutcomeBreaker",
+            "Fetched", "DeptFetched", "Inserted", "ExtractOk", "ExtractFail", "ExtractSkippedCap", "ReadComplete",
+            "ReadBodyOnly", "ReadPartial", "ReadFailed", "CollectorCodeError", "CampusParseEmpty", "DiscordPosted",
+            "DiscordEditNotes", "DiscordReminders", "RemindSkippedUnsure", "ApproximateNumberOfMessagesVisible",
+            "DeadlineKindDowngraded", "DeadlineUngrounded", "FactsConflict"} <= names
+    (status,) = [w["properties"] for w in body["widgets"] if w["type"] == "alarm"]
+    alarm_names = {a["Properties"]["AlarmName"] for a in t.find_resources("AWS::CloudWatch::Alarm").values()}
+    assert len(status["alarms"]) == len(alarm_names) and all(n.startswith("kw-") for n in alarm_names)

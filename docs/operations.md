@@ -189,6 +189,8 @@ cd infra
 
 ## 알람 몇 가지
 
+대시보드: [kw-campus](https://ap-northeast-2.console.aws.amazon.com/cloudwatch/home?region=ap-northeast-2#dashboards/dashboard/kw-campus). 브리지·수집·Discord 지표와 kw-* 알람 상태를 한 화면에 모았습니다(CDK가 만듦, 지표 50개 미만이라 무료).
+
 - `kw-collector-code-error`: 수집기가 다른 게시판을 계속 돌리려고 삼킨 예외(`main_error`, `<게시판>_error` 로그)가 한 시간에 1번 이상. Lambda Errors에는 안 잡히는 코드 문제입니다. 로그에서 그 줄의 `error`(예외 이름)를 봅니다.
 - `kw-collector-heartbeat`: 평일 09~19시(KST)에 학교 홈페이지 공지 목록 요청(`Fetched`, 막힌 요청도 셈)이 두 시간 연속 0번. CloudWatch 알람은 시간대를 정할 수 없어 지표 계산식 `IF(DAY(m) <= 5 AND HOUR(m) <= 9, m, 1)`(UTC 00~09시 = KST 09~18시, 같은 요일)로 그 밖의 시간은 1로 둡니다. 일정이 멈췄거나, 서버가 쉬는 중(`kw-collector-blocked`가 같이 울림)이거나, 수집 스위치를 일부러 껐을 때 울립니다. 껐을 때는 다시 켤 때까지 무시합니다.
 - `kw-campus-parse-empty`: 학식·학사일정 페이지가 왔는데 하나도 읽지 못함(`no_table`, `no_events`). 페이지 모양이 바뀐 것이라 `campus.parse_cafeteria`·`parse_calendar`를 고칩니다. 식단이 비어 있는 주(`no_meals`, 방학)는 세지 않습니다. 표가 없는 학식 페이지(`no_table`)는 평일에, 페이지에 방학·휴무 같은 말이 없고 다른 주 날짜만 보이지 않을 때만 셉니다(아니면 `closed`). 12월에 읽는 다음 해 학사일정(`calendar_next_year`)은 아직 안 올라온 때가 많아 비어 있어도 세지 않습니다.

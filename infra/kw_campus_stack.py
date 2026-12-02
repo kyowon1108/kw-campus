@@ -459,6 +459,7 @@ class KwCampusStack(cdk.Stack):
             topic.add_subscription(subs.EmailSubscription(alarm_email))
         topic.add_subscription(subs.LambdaSubscription(ops_alarm))  # every kw-* alarm to #운영
         action = cw_actions.SnsAction(topic)
+        alarms: list[cw.Alarm] = []  # every kw-* alarm, for the dashboard's status widget
 
         def alarm(name: str, metric: cw.IMetric, threshold: float = 1, notify: bool = True) -> None:
             a = cw.Alarm(
@@ -472,6 +473,7 @@ class KwCampusStack(cdk.Stack):
             )
             if notify:
                 a.add_alarm_action(action)
+            alarms.append(a)
 
         five_min = cdk.Duration.minutes(5)
         for f in (collector, dispatcher, sender, interactions, campus, public_mcp, bridge, bridge_result, bridge_ws,
@@ -587,10 +589,12 @@ class KwCampusStack(cdk.Stack):
         fetched = cw.Metric(namespace="KwCampus", metric_name="Fetched", statistic="Sum", period=cdk.Duration.hours(1))
         heartbeat = cw.MathExpression(expression="IF(DAY(m) <= 5 AND HOUR(m) <= 9, m, 1)", using_metrics={"m": fetched},
                                       period=cdk.Duration.hours(1), label="weekday daytime list requests")
-        cw.Alarm(self, "collector-heartbeat", alarm_name="kw-collector-heartbeat", metric=heartbeat, threshold=1,
-                 evaluation_periods=2, datapoints_to_alarm=2,
-                 comparison_operator=cw.ComparisonOperator.LESS_THAN_THRESHOLD,
-                 treat_missing_data=cw.TreatMissingData.NOT_BREACHING).add_alarm_action(action)
+        heartbeat_alarm = cw.Alarm(self, "collector-heartbeat", alarm_name="kw-collector-heartbeat", metric=heartbeat,
+                                   threshold=1, evaluation_periods=2, datapoints_to_alarm=2,
+                                   comparison_operator=cw.ComparisonOperator.LESS_THAN_THRESHOLD,
+                                   treat_missing_data=cw.TreatMissingData.NOT_BREACHING)
+        heartbeat_alarm.add_alarm_action(action)
+        alarms.append(heartbeat_alarm)
         # the cafeteria or calendar page answered but parsed to nothing (campus.py: its layout changed)
         alarm("campus-parse-empty", cw.Metric(namespace="KwCampus", metric_name="CampusParseEmpty",
                                               statistic="Sum", period=cdk.Duration.hours(1)))
@@ -598,6 +602,63 @@ class KwCampusStack(cdk.Stack):
         # buttons that couldn't change a role (bot role dragged below the subscription roles, token gone)
         alarm("discord-buttons-failed", cw.Metric(namespace="KwCampus", metric_name="InteractionFailed",
                                                   statistic="Sum", period=cdk.Duration.hours(1)), threshold=3)
+
+        # One dashboard "kw-campus", inside CloudWatch's free tier (3 dashboards of up to 50 metrics each;
+        # tests/test_stack.py keeps this one under 50).
+        hour, day = cdk.Duration.hours(1), cdk.Duration.days(1)
+
+        def kw(period: cdk.Duration, *names: str) -> list[cw.IMetric]:
+            return [cw.Metric(namespace="KwCampus", metric_name=n, statistic="Sum", period=period, label=n)
+                    for n in names]
+
+        def graph(title: str, metrics: list[cw.IMetric], width: int = 8) -> cw.GraphWidget:
+            return cw.GraphWidget(title=title, left=metrics, width=width, height=6)
+
+        def errors(f: lambda_.Function) -> cw.IMetric:
+            return f.metric_errors(period=hour, label=f"kw-{f.node.id.lower()} Errors")
+
+        dashboard = cw.Dashboard(self, "Dashboard", dashboard_name="kw-campus")
+        dashboard.add_widgets(cw.TextWidget(markdown="## Bridge", width=24, height=1))
+        dashboard.add_widgets(
+            graph("kw-bridge Lambda", [bridge.metric_invocations(period=five_min, label="Invocations"),
+                                       bridge.metric_errors(period=five_min, label="Errors"),
+                                       bridge.metric("ConcurrentExecutions", statistic="Maximum", period=five_min,
+                                                     label="ConcurrentExecutions")]),
+            graph("kw-bridge Duration", [bridge.metric_duration(statistic=s, period=five_min, label=s)
+                                         for s in ("p50", "p99", "Maximum")]),
+            graph("kw-bridge API", [bridge_api.metric_count(period=five_min, label="Count"),
+                                    bridge_api.metric_client_error(period=five_min, label="4xx"),
+                                    bridge_api.metric_server_error(period=five_min, label="5xx")]),
+        )
+        dashboard.add_widgets(
+            graph("kw-bridge API Latency p99", [bridge_api.metric_latency(statistic="p99", period=five_min,
+                                                                          label="Latency p99")]),
+            graph("Agent outcomes · BridgeDeadline", kw(five_min, "AgentOutcomeOk", "AgentOutcomeTimeout",
+                                                         "AgentOutcomeOffline", "AgentOutcomeBreaker",
+                                                         "BridgeDeadline"), width=16),
+        )
+        dashboard.add_widgets(cw.TextWidget(markdown="## 수집·읽기", width=24, height=1))
+        dashboard.add_widgets(
+            graph("수집", kw(hour, "Fetched", "DeptFetched", "Inserted", "CollectorCodeError", "CampusParseEmpty")),
+            graph("추출", kw(hour, "ExtractOk", "ExtractFail", "ExtractSkippedCap")),
+            graph("본문 읽기", kw(hour, "ReadComplete", "ReadBodyOnly", "ReadPartial", "ReadFailed")),
+        )
+        dashboard.add_widgets(cw.TextWidget(markdown="## Discord·리마인더", width=24, height=1))
+        dashboard.add_widgets(
+            graph("Discord", kw(hour, "DiscordPosted", "DiscordEditNotes", "DiscordReminders",
+                                "RemindSkippedUnsure")),
+            graph("kw-discord 큐", [queue.metric_approximate_number_of_messages_visible(period=five_min,
+                                                                                     label="kw-discord"),
+                                   dlq.metric_approximate_number_of_messages_visible(period=five_min,
+                                                                                   label="kw-discord-dlq")]),
+            graph("Lambda Errors", [errors(sender), errors(dispatcher)]),
+        )
+        dashboard.add_widgets(cw.TextWidget(markdown="## 알람·공지 읽기 품질", width=24, height=1))
+        dashboard.add_widgets(
+            cw.AlarmStatusWidget(title="kw-* 알람", alarms=alarms, width=16, height=8,
+                                 sort_by=cw.AlarmStatusWidgetSortBy.STATE_UPDATED_TIMESTAMP),
+            graph("공지 읽기 품질", kw(day, "DeadlineKindDowngraded", "DeadlineUngrounded", "FactsConflict")),
+        )
 
         cdk.CfnOutput(self, "PublicTableName", value=public.table_name)
         cdk.CfnOutput(self, "DiscordQueueUrl", value=queue.queue_url)

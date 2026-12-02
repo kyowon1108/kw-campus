@@ -13,6 +13,11 @@ ends its wait before that with time_left(). Before the deadline, at SLOW_LOG_S, 
 logs "http_slow" with where the request's tasks wait. A blocking sync call (boto3 in an async handler) holds
 the loop, so neither that callback nor the cancel can run: a watchdog thread then reads the loop thread's
 frames. Whichever of the two comes first logs the line, once (_once).
+
+A request is finished once its last body message (more_body false) is sent: the "http" line is logged then,
+with that status and ms, and the slow log, the watchdog and the deadline are called off. Code still running
+after it (a Starlette FileResponse closing its file) is no longer timed: a Lambda sandbox frozen right after
+the response and thawed minutes later would otherwise count a sent download as a deadline cut.
 """
 
 from __future__ import annotations
@@ -20,6 +25,7 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import json
+import math
 import os
 import re
 import sys
@@ -192,6 +198,7 @@ def wrap(route):
         fields: dict[str, object] = {"m": scope["method"], "p": _path_class(scope["path"])}
         is_mcp = scope["path"].rstrip("/") == "/mcp"
         status, rpc_id, first_slow = None, None, _once()
+        finished, timed_out, deadline = False, False, None
         token = _RequestState(started + REQUEST_DEADLINE_S)
         context = _REQUEST.set(token)
 
@@ -209,6 +216,25 @@ def wrap(route):
             if message["type"] == "http.response.start":
                 status = message["status"]
             await send(message)
+            if message["type"] == "http.response.body" and not message.get("more_body"):
+                finish()
+
+        def finish() -> None:
+            """The response is sent: log it now and call off the slow log, the watchdog and the deadline."""
+            nonlocal finished
+            if finished or timed_out:  # the deadline's own answer is logged as the cut it is
+                return
+            finished = True
+            first_slow()  # takes the slow line's one turn: it is never logged now
+            slow_call.cancel()
+            dog.cancel()
+            if deadline is not None:
+                deadline.deadline = math.inf
+            log_http()
+
+        def log_http(cut: bool = False) -> None:
+            log("http", **fields, s=status, ms=round((time.monotonic() - started) * 1000), cold=cold,
+                **({"timeout": True} if cut else {}))
 
         skip = {app.__code__, run.__code__, route.__code__, sending.__code__}
 
@@ -230,11 +256,10 @@ def wrap(route):
         dog = threading.Timer(SLOW_LOG_S + WATCHDOG_GRACE_S, watchdog)
         dog.daemon = True
         dog.start()
-        timed_out = False
         try:
             with anyio.move_on_after(token.deadline - time.monotonic()) as deadline:
                 await run()
-            timed_out = deadline.cancelled_caught
+            timed_out = deadline.cancelled_caught and not finished
             if timed_out:
                 metrics(BridgeDeadline=1)
             if timed_out and status is None:  # once the response has started there is nothing left to say
@@ -251,7 +276,7 @@ def wrap(route):
             slow_call.cancel()
             dog.cancel()
             _REQUEST.reset(context)
-            log("http", **fields, s=status, ms=round((time.monotonic() - started) * 1000), cold=cold,
-                **({"timeout": True} if timed_out else {}))
+            if not finished:
+                log_http(timed_out)
 
     return app

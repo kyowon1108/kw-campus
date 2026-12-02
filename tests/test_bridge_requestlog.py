@@ -213,6 +213,26 @@ def test_a_blocking_call_is_found_by_the_watchdog(env, capsys, monkeypatch, quic
     assert slow["blocked"] is True and "blocking_public_api" in slow["where"]
 
 
+def test_a_request_is_finished_once_its_last_body_is_sent(env, capsys, monkeypatch, quick_deadline):
+    """A sent response whose app coroutine returns late (a FileResponse in a sandbox frozen after the send, thawed
+    minutes later) is no deadline cut: one http line with the send's status and ms, no slow line, no count."""
+
+    async def sent_then_frozen(scope, receive, send):
+        await send({"type": "http.response.start", "status": 200, "headers": [(b"content-length", b"2")]})
+        await send({"type": "http.response.body", "body": b"ok", "more_body": False})
+        await asyncio.sleep(0.8)  # past SLOW_LOG_S, the watchdog and REQUEST_DEADLINE_S
+
+    monkeypatch.setattr(bridge, "_public_api", sent_then_frozen)
+    capsys.readouterr()
+    r = env["client"].get(f"/c/{INVITE}/api/notices")
+    assert r.status_code == 200 and r.text == "ok"
+    time.sleep(0.1)
+    out = capsys.readouterr().out
+    (line,) = events(out, "http")
+    assert line["s"] == 200 and "timeout" not in line and line["ms"] < 300
+    assert not events(out, "http_slow") and "BridgeDeadline" not in metric_names(out)
+
+
 def test_a_fast_request_logs_no_slow_line(env, capsys, monkeypatch, quick_deadline):
     monkeypatch.setattr(requestlog, "SLOW_LOG_S", 0.05)
     capsys.readouterr()
