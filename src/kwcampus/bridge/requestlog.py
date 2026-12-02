@@ -38,6 +38,7 @@ from pathlib import Path
 import anyio
 from starlette.responses import JSONResponse
 
+from kwcampus import obs
 from kwcampus.obs import log, metrics
 
 REQUEST_DEADLINE_S = 25.0
@@ -67,6 +68,7 @@ class _RequestState:
         self.deadline = deadline
 
 
+_TOOL_ERROR = re.compile(rb'"isError"\s*:\s*true')
 _REQUEST: contextvars.ContextVar[_RequestState | None] = contextvars.ContextVar("kw_request", default=None)
 # as code objects spell it (sysconfig may name a symlink of the same directory)
 _STDLIB = (sysconfig.get_paths()["stdlib"], os.path.dirname(os.path.dirname(asyncio.__file__)))
@@ -201,6 +203,7 @@ def wrap(route):
         finished, timed_out, deadline = False, False, None
         token = _RequestState(started + REQUEST_DEADLINE_S)
         context = _REQUEST.set(token)
+        notes, _ = obs.start_notes()  # this task's context: tools add their codes (obs.note)
 
         async def run():
             nonlocal rpc_id
@@ -215,6 +218,9 @@ def wrap(route):
             nonlocal status
             if message["type"] == "http.response.start":
                 status = message["status"]
+            if "tool" in fields and message["type"] == "http.response.body" and _TOOL_ERROR.search(
+                    message.get("body") or b""):
+                notes["err"] = 1  # the tool answered with an error (isError), on an HTTP 200
             await send(message)
             if message["type"] == "http.response.body" and not message.get("more_body"):
                 finish()
@@ -234,7 +240,7 @@ def wrap(route):
 
         def log_http(cut: bool = False) -> None:
             log("http", **fields, s=status, ms=round((time.monotonic() - started) * 1000), cold=cold,
-                **({"timeout": True} if cut else {}))
+                **notes, **({"timeout": True} if cut else {}))
 
         skip = {app.__code__, run.__code__, route.__code__, sending.__code__}
 

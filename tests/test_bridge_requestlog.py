@@ -90,7 +90,7 @@ def test_mcp_lines_name_the_method_and_tool_but_never_arguments(env, capsys):
     assert listed_line == {**listed_line, "m": "POST", "p": "/mcp", "rpc": "tools/list", "s": 200}
     assert "tool" not in listed_line
     assert called_line == {**called_line, "rpc": "tools/call", "tool": "my_syllabus", "s": 200}
-    assert set(called_line) == {"event", "m", "p", "rpc", "tool", "s", "ms", "cold"}
+    assert set(called_line) == {"event", "m", "p", "rpc", "tool", "s", "ms", "cold", "agent"}  # agent: its outcome code
     assert "argument-secret-7" not in out and token not in out
 
 
@@ -346,3 +346,18 @@ def test_nothing_goes_to_the_pc_with_too_little_of_the_request_left(env, capsys,
     assert not [row for row in rows if str(row["PK"]).startswith("RESULT#")]
     out = capsys.readouterr().out
     assert "AgentOutcomeTimeout" in metric_names(out) and "BridgeDeadline" not in metric_names(out)
+
+
+def test_tool_lines_carry_counts_and_error_flags_never_the_words(env, capsys):
+    c = env["client"]
+    token = connected_token(env)
+    capsys.readouterr()
+    mcp_call(c, token, "tools/call", {"name": "search_notices", "arguments": {"query": "운해 장학 비밀단어"}})
+    mcp_call(c, token, "tools/call", {"name": "search_notices", "arguments": {"query": "x", "category": "없는분류"}})
+    mcp_call(c, token, "tools/call", {"name": "get_notice", "arguments": {"post_id": "dept-ee-1"}})
+    out = capsys.readouterr().out
+    found, unknown, got = events(out, "http")
+    assert found["tool"] == "search_notices" and found["n"] == 0 and found["words"] == 3 and "err" not in found
+    assert unknown["err"] == 1 and unknown["why"] == "unknown_category"
+    assert got["n"] == 0
+    assert "비밀단어" not in out and "운해" not in out

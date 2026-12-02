@@ -6,6 +6,7 @@ content, tokens, and HTTP bodies never go to the logs.
 
 from __future__ import annotations
 
+import contextvars
 import json
 import time
 
@@ -33,3 +34,20 @@ def metrics(**values: int) -> None:
         ),
         flush=True,
     )
+
+
+# Short codes a request adds to its own "http" log line (bridge/requestlog.py): how many rows a search found, why a
+# read was refused, what the PC agent answered. Counts and codes only, never what was asked or found.
+_NOTES: contextvars.ContextVar[dict | None] = contextvars.ContextVar("kw_notes", default=None)
+
+
+def note(**codes: object) -> None:
+    """Add to the current request's log line; nothing outside a logged request (the public MCP, tests)."""
+    notes = _NOTES.get()
+    if notes is not None:
+        notes.update(codes)
+
+
+def start_notes() -> tuple[dict, contextvars.Token]:
+    notes: dict = {}
+    return notes, _NOTES.set(notes)

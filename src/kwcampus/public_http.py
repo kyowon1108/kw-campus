@@ -32,6 +32,7 @@ from starlette.responses import JSONResponse, PlainTextResponse
 
 from kwcampus import campus, invites, public_data
 from kwcampus.config import KST, PUBLIC_TABLE
+from kwcampus.obs import note
 
 _PATH = re.compile(r"^/c/([A-Za-z0-9_-]{20,80})(/mcp|/api/notices|/api/menu|/api/calendar)/?$")
 
@@ -103,10 +104,13 @@ def search_notices(query: str, category: str | None = None, since: str | None = 
     2022년 3월 이후의 지난 공지도 찾습니다. archived: true인 결과는 지난 목록에서 찾은 글이라 제목·게시일·링크만 있으니,
     게시일을 밝히고 올해 일정은 새 공지로 확인하라고 알리세요."""
     try:
-        return public_data.search(_table(), query, category, _date(since, "since"), limit, open_only=open_only,
+        rows = public_data.search(_table(), query, category, _date(since, "since"), limit, open_only=open_only,
                                   deadline_after=_date(deadline_after, "deadline_after"))
     except public_data.UnknownCategory as e:
+        note(why="unknown_category")
         raise ToolError(str(e)) from None
+    note(n=len(rows), old=sum(1 for r in rows if r.get("archived")), words=len(query.split()))
+    return rows
 
 
 @mcp.tool(annotations=READ_ONLY)
@@ -114,7 +118,9 @@ def get_notice(post_id: str) -> dict[str, Any]:
     """post_id로 공지 하나를 봅니다(제목·분류·부서·날짜·링크, 있으면 deadline과 extracted).
     read가 있으면 공지를 다 읽지 못한 것입니다(missing: body·images·files). 그때는 학생에게 원문의 포스터나 글을
     직접 확인하라고 알려 주세요."""
-    return public_data.get(_table(), post_id) or {"error": "not_found", "post_id": post_id}
+    row = public_data.get(_table(), post_id)
+    note(n=int(row is not None))
+    return row or {"error": "not_found", "post_id": post_id}
 
 
 _WEEKDAYS = {"월": 0, "화": 1, "수": 2, "목": 3, "금": 4, "토": 5, "일": 6}

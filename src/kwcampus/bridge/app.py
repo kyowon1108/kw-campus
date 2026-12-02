@@ -79,7 +79,7 @@ from kwcampus.bridge import (
     store,
 )
 from kwcampus.config import KST, NOTICE_SOURCE
-from kwcampus.obs import log, metrics
+from kwcampus.obs import log, metrics, note
 from kwcampus.routing import CATEGORY_LABEL
 
 BASE_URL = os.environ.get("KW_BRIDGE_BASE_URL", "http://localhost:8080").rstrip("/")
@@ -378,6 +378,7 @@ _OUTCOME = {
 
 def _outcome(name: str) -> None:
     metrics(**{name: 1})
+    note(agent=name.removeprefix("AgentOutcome"))
 
 
 _INVITE_OF: dict[str, str | None] = {}  # uid -> invite hash: set at registration and never changed
@@ -947,7 +948,9 @@ async def school_guide(question: str, category: str | None = None) -> dict[str, 
     내 학점·이수 현황이 필요하면 my_graduation이나
     my_graduation_outlook을, 이번 학기 날짜·변경은 search_notices를 함께 쓰세요. 그 분야의 최근 공지가 있으면
     recent_notices(제목·게시일·url·마감·대상·신청 방법)를 함께 줍니다. "unavailable"이면 공지를 확인하지 못한 것이에요."""
-    return _with_recent_notices(knowledge.guide(question, category))
+    answer = _with_recent_notices(knowledge.guide(question, category))
+    note(n=len(answer.get("answers") or answer.get("results") or []) if isinstance(answer, dict) else 0)
+    return answer
 
 
 def _with_recent_notices(answer: dict[str, Any]) -> dict[str, Any]:

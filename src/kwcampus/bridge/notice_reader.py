@@ -39,7 +39,7 @@ from kwcampus import extract, politeness, public_data, public_http, smallboards
 from kwcampus.bridge import store
 from kwcampus.config import KST
 from kwcampus.kwnotice.redaction import redact_text
-from kwcampus.obs import log, metrics
+from kwcampus.obs import log, metrics, note
 
 DAILY_CAP = 200
 # 총동문회, 총학생회 and 현장실습 are small outside sites: the connector keeps under their collector's daily cap too.
@@ -187,6 +187,7 @@ async def read_notice(url: str = "", post_id: str = "", attachment: int | None =
                                            transport=_transport)
     except notices.NoticeError as e:
         metrics(NoticeReadRefused=1)
+        note(why=getattr(e, "reason", type(e).__name__), host=_host(url, post_id))
         raise ToolError(str(e)) from None
     answer.data = _redacted(answer.data)
     blocks = answer.content()
@@ -194,3 +195,11 @@ async def read_notice(url: str = "", post_id: str = "", attachment: int | None =
         del blocks[-2:]
     metrics(NoticeRead=1)
     return blocks
+
+
+def _host(url: str | None, post_id: str | None) -> str:
+    """Which site a refused read was for: a host name or the post id's board ("dept-ee"), never the address."""
+    if url:
+        return (urlsplit(url).hostname or "?")[:60]
+    pid = str(post_id or "")
+    return pid.rsplit("-", 1)[0][:40] if "-" in pid else ("www" if pid.isdigit() else "?")
