@@ -6,6 +6,8 @@
     uv run python scripts/collector_admin.py takedown dept-ee-646           # the notice and its Discord messages
     uv run python scripts/collector_admin.py takedown dept-ee-646 --apply   # delete them
     uv run python scripts/collector_admin.py redaction-report               # notices the current masking would change
+    uv run python scripts/collector_admin.py archive-status                 # the archive backfill, board by board
+    uv run python scripts/collector_admin.py archive-copy-live --apply      # once: today's notices into the archive
     uv run python scripts/collector_admin.py extract-backfill               # what a backfill would read (counts)
     uv run python scripts/collector_admin.py extract-backfill --days 45 --max 150 --budget 25 --apply
     uv run python scripts/collector_admin.py extract-backfill --incomplete          # unread or unfinished reads too
@@ -15,8 +17,9 @@ not disabled. Clearing only `disabled` by hand would leave the block count at 3,
 block would switch it off again.
 
 takedown removes one notice everywhere we keep it: the Discord message (and its "수정됨" reply) in
-every channel it went to, the delivery records, and the kw-public item, which stays as a blank
-tombstone (removed=true) so the next collector run does not bring it back. The bot deletes only its
+every channel it went to, the delivery records, its archived row (archive.py), and the kw-public item,
+which stays as a blank tombstone (removed=true) so neither the next collector run nor the archive brings
+it back. The bot deletes only its
 own messages, which needs no extra Discord permission. Use it when the school deleted a post that
 exposed people, or when someone asks for a notice to be removed.
 
@@ -62,7 +65,7 @@ from datetime import UTC, datetime, timedelta
 import boto3
 from boto3.dynamodb.conditions import Key
 
-from kwcampus import extract, notice_assets, params, politeness, public_data
+from kwcampus import archive, extract, notice_assets, params, politeness, public_data
 from kwcampus.config import (
     DELIVERY_TABLE,
     DISCORD_TOKEN_PARAM,
@@ -141,6 +144,18 @@ def takedown(public, delivery, post_id: str, apply: bool, send=None, token: str 
                         pass
         if apply:
             delivery.delete_item(Key={"PK": record["PK"], "SK": record["SK"]})
+    archive_key = {"PK": archive.ARCHIVE_PK, "SK": f"{key['PK'][4:]}#{key['SK'][2:]}"}
+    old = public.get_item(Key=archive_key).get("Item")
+    if old:
+        lines.append(f"archive {archive_key['SK']}: posted {old.get('posted_date')}, {old.get('url')}")
+    if old and apply:
+        public.delete_item(Key=archive_key)
+    if apply and not item:  # expired here, or never collected: a tombstone keeps the archive from adding it
+        # whole in one write: the dispatcher skips seed and removed rows on INSERT
+        public.put_item(Item={**key, "source": key["PK"][4:], "seed": True, "removed": True, "title": "",
+                              "title_key": "", "removed_at": int(now.timestamp()),
+                              "ttl": int((now + TOMBSTONE_TTL).timestamp())})
+        public_data.clear_cache()
     if item and apply:  # a blank tombstone: the collector's upsert never rewrites a removed item
         public.update_item(
             Key=key,
@@ -337,6 +352,9 @@ def main(argv: list[str] | None = None) -> int:
     take.add_argument("post_id", help='the public post id: "55001", "dept-ee-646", "aicon-3516"')
     take.add_argument("--apply", action="store_true")
     sub.add_parser("redaction-report")
+    copy = sub.add_parser("archive-copy-live")
+    copy.add_argument("--apply", action="store_true")
+    sub.add_parser("archive-status")
     back = sub.add_parser("extract-backfill")
     back.add_argument("--days", type=int, default=None, help="only notices posted in the last N days (default: all)")
     back.add_argument("--max", type=int, default=150, help="notices to read at most")
@@ -366,6 +384,14 @@ def main(argv: list[str] | None = None) -> int:
                 return 2
             send = call
         print("\n".join(takedown(public, dynamodb.Table(DELIVERY_TABLE), args.post_id, args.apply, send, token)))
+    elif args.command == "archive-copy-live":
+        if not args.apply:
+            print("dry run: would copy every live notice into the archive (add --apply)")
+            return 0
+        print("copied", archive.copy_live(public, list(public_data.SOURCES), datetime.now(UTC)))
+    elif args.command == "archive-status":
+        for source, st in sorted(archive.states(public).items()):
+            print(source, {k: v for k, v in st.items() if k not in ("PK", "SK", "prev_ids")})
     elif args.command == "extract-backfill":
         os.environ.setdefault("AWS_DEFAULT_REGION", args.region)  # SSM: the Claude key, in Seoul
         now = datetime.now(UTC)

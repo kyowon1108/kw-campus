@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import hashlib
 import re
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 
 from botocore.exceptions import ClientError
 
@@ -33,6 +33,12 @@ from kwcampus.kwnotice.redaction import REDACTION_LEVEL
 
 SCHEMA_VERSION = 1
 BODY_QUEUE = "BODYQ"
+# Every notice also gets a copy under ARCHIVE (archive.py), kept this long from its last change, so search still
+# finds it after the notice itself expires (NOTICE_TTL). The copy holds what the list shows: no read facts.
+ARCHIVE_PK = "ARCHIVE"
+ARCHIVE_KEEP = timedelta(days=3 * 365)
+_ARCHIVE_FIELDS = ("source", "post_id", "title", "title_key", "category_id", "department", "posted_date",
+                   "updated_date", "url", "pinned", "norm_v")
 # A page not read by then is old news: the queue row goes with its ttl.
 BODY_QUEUE_TTL = timedelta(days=14)
 _TAGS = re.compile(r"\[[^\]]*\]|\([^)]*\)|【[^】]*】|<[^>]*>")
@@ -113,18 +119,34 @@ def queue_extra(table, item: dict[str, object], fields: dict[str, object]) -> bo
     return True
 
 
+def archive_copy(table, item: dict, now: datetime, overwrite: bool = True) -> bool:
+    """Write (or refresh) a notice's archive copy. overwrite=False leaves an existing copy alone."""
+    copy = {"PK": ARCHIVE_PK, "SK": f"{item['source']}#{item['post_id']}",
+            **{k: item[k] for k in _ARCHIVE_FIELDS if k in item},
+            "archived_at": int(now.timestamp()), "ttl": int((now + ARCHIVE_KEEP).timestamp())}
+    try:
+        table.put_item(Item=copy, **({} if overwrite else {"ConditionExpression": "attribute_not_exists(PK)"}))
+    except ClientError as e:
+        if e.response["Error"]["Code"] == "ConditionalCheckFailedException":
+            return False
+        raise
+    return True
+
+
 def upsert(table, item: dict[str, object]) -> str:
     """Insert a new notice or update a changed one. Returns inserted/updated/unchanged.
 
     An update also moves posted_date (a department re-posting an old post for a new term keeps its
     number but gets a new 등록일) and the ttl: a notice the school keeps changing stays 120 days
-    from its last change. A new notice that is no seed row, and any notice whose title or updated date
+    from its last change. Both write the notice's archive copy too (archive_copy), so search keeps finding it
+    for ARCHIVE_KEEP after it expires here. A new notice that is no seed row, and any notice whose title or updated date
     changed (the school's edits, which the Discord edit note also follows), get their page queued
     (queue_body)."""
     try:
         table.put_item(Item=item, ConditionExpression="attribute_not_exists(PK)")
         if not item.get("seed"):
             queue_body(table, item)
+        archive_copy(table, item, _at(item))
         return "inserted"
     except ClientError as e:
         if e.response["Error"]["Code"] != "ConditionalCheckFailedException":
@@ -164,7 +186,12 @@ def upsert(table, item: dict[str, object]) -> str:
     edited = old.get("updated_date") != item["updated_date"]  # 수정일 moved: the page may say something new
     if (old.get("title") != item["title"] and not ours) or edited:
         queue_body(table, item)
+    archive_copy(table, item, _at(item))  # the copy follows the school's edits (a taken-down one never gets here)
     return "updated"
+
+
+def _at(item: dict) -> datetime:
+    return datetime.fromtimestamp(int(item["first_seen"]), UTC)
 
 
 def is_seeded(table, source: str) -> bool:

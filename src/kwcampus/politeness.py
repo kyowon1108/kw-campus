@@ -81,7 +81,8 @@ def state(table, origin: str) -> dict:
 
 
 # Each pool's KST day and count on the gate item: the list requests (None) and the page reads ("body").
-_POOLS: dict[str | None, tuple[str, str]] = {None: ("day", "day_count"), "body": ("body_day", "body_day_count")}
+_POOLS: dict[str | None, tuple[str, str]] = {None: ("day", "day_count"), "body": ("body_day", "body_day_count"),
+                                             "archive": ("archive_day", "archive_day_count")}  # archive.py
 
 
 def day_count(item: dict, now: datetime, pool: str | None = None) -> int:

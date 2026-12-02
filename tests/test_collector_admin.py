@@ -47,7 +47,7 @@ def test_takedown_deletes_the_messages_records_and_keeps_a_tombstone(aws, monkey
         return {}
 
     dry = admin.takedown(public, delivery, "dept-ee-646", apply=False, send=send, token="t")
-    assert sent == [] and dry[-1].startswith("dry run") and len(dry) == 4
+    assert sent == [] and dry[-1].startswith("dry run") and len(dry) == 5  # its archive copy too
     assert "Item" in delivery.get_item(Key=dkey)
 
     admin.takedown(public, delivery, "dept-ee-646", apply=True, send=send, token="t", now=NOW)
@@ -55,6 +55,7 @@ def test_takedown_deletes_the_messages_records_and_keeps_a_tombstone(aws, monkey
     assert "Item" not in delivery.get_item(Key=dkey)
     item = public.get_item(Key={"PK": "SRC#dept-ee", "SK": "N#646"})["Item"]
     assert item["removed"] is True and item["title"] == ""
+    assert "Item" not in public.get_item(Key={"PK": "ARCHIVE", "SK": "dept-ee#646"})
     public_data.clear_cache()
     assert public_data.get(public, "dept-ee-646") is None
 

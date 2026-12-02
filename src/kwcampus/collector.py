@@ -9,7 +9,8 @@ Every couple of hours a second www request reads the 취업게시판 or the FAQ,
 The page runs (event {"phase": "pages"}, 10 minutes after each daytime list run) read queued notice
 pages instead, one per server, and pull facts out of them (extract.py). Same kill switch. The night runs
 (event {"phase": "sweep"}, every night from 22:00) read again older notices with no finished read, from the
-day's leftover requests (sweep.py; also its own switch).
+day's leftover requests (sweep.py; also its own switch). The archive runs (event {"phase": "archive"}, evenings
+and nights) read older list pages, once, so search finds last year's notices too (archive.py).
 """
 
 from __future__ import annotations
@@ -22,6 +23,7 @@ import boto3
 
 from kwcampus import (
     aicon,
+    archive,
     deptboards,
     extract,
     params,
@@ -118,10 +120,12 @@ def handler(event, context):
 
     time_left = (lambda: context.get_remaining_time_in_millis() / 1000) if context else None
     phase = (event or {}).get("phase")
-    if phase in ("pages", "sweep"):
+    if phase in ("pages", "sweep", "archive"):
         if not params.is_true(COLLECTOR_ENABLED_PARAM):
             log("collector_skip", reason="disabled")
             return {"status": "disabled"}
+        if phase == "archive":  # older list pages, back to archive.SINCE, for search
+            return {"archive": archive.collect(now, table, clock=clock, time_left=time_left)}
         if phase == "sweep":  # its own switch too (sweep.SWITCH_PARAM); it never raises
             return {"sweep": sweep.collect(now, table, clock=clock, time_left=time_left)}
         return {"pages": extract.collect(now, table, clock=clock, time_left=time_left)}

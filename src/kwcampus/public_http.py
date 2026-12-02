@@ -99,7 +99,9 @@ def search_notices(query: str, category: str | None = None, since: str | None = 
     """제목·부서와 공지 본문에서 읽어 둔 대상·자격·신청 방법·금액·마감·요약(extracted)에서 검색합니다. 띄어쓴 단어가 모두
     들어간 공지만 찾고, 제목·부서에 모두 들어간 공지를 먼저 돌려줍니다. 결과가 비면 다른 말로 다시 찾으세요(예: 세부전공 →
     전공 변경·전공배정, 드랍 → 수강포기). since는 YYYY-MM-DD(그날 이후 게시).
-    open_only=True면 마감이 오늘 이후인 공지만, deadline_after(YYYY-MM-DD)면 그날 이후 마감인 공지만 찾습니다."""
+    open_only=True면 마감이 오늘 이후인 공지만, deadline_after(YYYY-MM-DD)면 그날 이후 마감인 공지만 찾습니다.
+    2022년 3월 이후의 지난 공지도 찾습니다. archived: true인 결과는 지난 목록에서 찾은 글이라 제목·게시일·링크만 있으니,
+    게시일을 밝히고 올해 일정은 새 공지로 확인하라고 알리세요."""
     try:
         return public_data.search(_table(), query, category, _date(since, "since"), limit, open_only=open_only,
                                   deadline_after=_date(deadline_after, "deadline_after"))

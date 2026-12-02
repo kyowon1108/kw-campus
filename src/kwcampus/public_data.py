@@ -38,13 +38,14 @@ from datetime import UTC, date, datetime
 from boto3.dynamodb.conditions import Key
 from kw_mcp.combined import COLLEGE_OF_DEPARTMENT
 
-from kwcampus import deptboards, extract, smallboards, wixfeeds, wwwboards
+from kwcampus import archive, deptboards, extract, smallboards, wixfeeds, wwwboards
 from kwcampus.config import KST, NOTICE_SOURCE
 from kwcampus.kwnotice.redaction import redact_text
 from kwcampus.routing import CATEGORY_LABEL, QUIET_CATEGORIES
 
-_CACHE: dict[str, tuple[float, list[dict]]] = {}
+_CACHE: dict[str, tuple[float, list[dict], frozenset]] = {}
 CACHE_S = 60
+ARCHIVE_CACHE_S = 600  # the archive grows only at night, a page at a time
 # Copies of one notice posted by several boards within this many days fold into one result.
 CROSS_POST_DAYS = 7
 MAX_LIMIT = 50  # rows one answer carries
@@ -213,20 +214,54 @@ def _order(item: dict) -> tuple[str, int, int]:
     return (str(item.get("posted_date", "")), int(item.get("first_seen") or 0), int(raw) if raw.isdigit() else 0)
 
 
-def notices(table, source: str | None = None) -> list[dict]:
+def notices(table, source: str | None = None, with_archive: bool = False) -> list[dict]:
     """Notices of one source, or of every source (main board + departments) by default, newest
-    first. Each row also carries its source as "_source" (dropped on the way out, see _out)."""
+    first. Each row also carries its source as "_source" (dropped on the way out, see _out).
+    with_archive adds the archived older list rows (archive.py) that aren't live here or taken down,
+    each marked archived: search and get only."""
     key = source or "*"
     hit = _CACHE.get(key)
-    if hit and time.monotonic() - hit[0] < CACHE_S:
+    if not hit or time.monotonic() - hit[0] >= CACHE_S:
+        now = time.time()
+        stored = [(src, i) for src in ((source,) if source else SOURCES) for i in _query_all(table, f"SRC#{src}")]
+        items = [(src, i) for src, i in stored if _live(i, now)]
+        items.sort(key=lambda pair: _order(pair[1]), reverse=True)
+        rows = [{**public_view(i), "_source": src} for src, i in items]
+        held = frozenset((src, str(i["SK"])[2:]) for src, i in stored if _live(i, now) or i.get("removed"))
+        hit = _CACHE[key] = (time.monotonic(), rows, held)
+    if not with_archive:
+        return hit[1]
+    old = [r for r in _archived_rows(table) if (not source or r["_source"] == source)
+           and (r["_source"], r["_raw_id"]) not in hit[2]]
+    return _merged(hit[1], old) if old else hit[1]
+
+
+def _archived_rows(table) -> list[dict]:
+    """The archive's rows as served (archived: true), newest first; cached ARCHIVE_CACHE_S."""
+    hit = _CACHE.get("archive")
+    if hit and time.monotonic() - hit[0] < ARCHIVE_CACHE_S:
         return hit[1]
     now = time.time()
-    items = [(src, i) for src in ((source,) if source else SOURCES) for i in _query_all(table, f"SRC#{src}")
-             if _live(i, now)]
-    items.sort(key=lambda pair: _order(pair[1]), reverse=True)
-    rows = [{**public_view(i), "_source": src} for src, i in items]
-    _CACHE[key] = (time.monotonic(), rows)
+    items = [i for i in archive.archived(table) if _live(i, now)]
+    items.sort(key=_order, reverse=True)
+    rows = [{**public_view(i), "archived": True, "_source": str(i["source"]), "_raw_id": str(i["post_id"])}
+            for i in items]
+    _CACHE["archive"] = (time.monotonic(), rows, frozenset())
     return rows
+
+
+def _merged(live: list[dict], old: list[dict]) -> list[dict]:
+    """Two newest-first lists as one, by posted date (an archived row is never newer than page 1, but a
+    board's page 1 may hold old pinned posts)."""
+    out, i, j = [], 0, 0
+    while i < len(live) and j < len(old):
+        if str(live[i]["posted_date"]) >= str(old[j]["posted_date"]):
+            out.append(live[i])
+            i += 1
+        else:
+            out.append(old[j])
+            j += 1
+    return out + live[i:] + old[j:]
 
 
 def _out(row: dict) -> dict:
@@ -389,7 +424,7 @@ def search(table, query: str, category: str | Iterable[str] | None = None, since
     those with every word in the title or department come first, each group newest first. Filters apply
     before the limit."""
     terms = [t.casefold() for t in query.split() if t.strip()]
-    rows = _filter(notices(table), category, since, quiet=bool(terms), sources=sources,
+    rows = _filter(notices(table, with_archive=bool(terms)), category, since, quiet=bool(terms), sources=sources,
                    deadline_from=_deadline_from(deadline_after, open_only))
     titled, by_facts = [], []
     for r in rows:
@@ -414,7 +449,9 @@ def _facts_text(row: dict) -> str:
 
 
 def get(table, post_id: str) -> dict | None:
-    row = next((r for r in notices(table) if r["post_id"] == str(post_id).strip()), None)
+    wanted = str(post_id).strip()
+    row = next((r for r in notices(table) if r["post_id"] == wanted), None) or next(
+        (r for r in notices(table, with_archive=True) if r["post_id"] == wanted), None)
     return _out(row) if row else None
 
 

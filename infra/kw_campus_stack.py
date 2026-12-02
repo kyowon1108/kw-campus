@@ -30,6 +30,13 @@ PAGES_SCHEDULE = "cron(10/20 9-18 ? * MON-FRI *)"
 # Every night, weekends too, 22:00-23:40 KST every 20 minutes: the sweep reads again older notices with no
 # finished read (sweep.py), from what the day left each server after its last list run (21:00).
 SWEEP_SCHEDULE = "cron(0/20 22-23 ? * * *)"
+# All day, every day, every minute 1-7 of every ten: the archive reads older list pages once, two rounds 30 s
+# apart, one page per server a round, so search finds last year's notices (archive.py). Every other run that
+# asks a server's gate (list, page, sweep, campus, rule watch) starts on a minute ending in 0, and no archive
+# request starts from minute 8, so the collector (concurrency 1) is free by then. Once every board is done a
+# run is one DynamoDB query.
+ARCHIVE_SCHEDULES = {"CollectArchiveSchedule": (
+    "kw-collector-archive", "cron(" + ",".join(f"{t * 10 + 1}-{t * 10 + 7}" for t in range(6)) + " * ? * * *)")}
 # Weekdays 07:30 KST: cafeteria menu / academic calendar refresh (0-2 www requests a run).
 CAMPUS_SCHEDULE = "cron(30 7 ? * MON-FRI *)"
 # Weekdays 08:30 KST: D-3 / D-1 reminders under announced notices (reminders.py).
@@ -437,7 +444,8 @@ class KwCampusStack(cdk.Stack):
         collector_runs = {"CollectSchedule": ("kw-collector-tick", COLLECT_SCHEDULE, None),
                           **{k: (name, expr, None) for k, (name, expr) in EXTRA_COLLECT_SCHEDULES.items()},
                           "CollectPagesSchedule": ("kw-collector-pages", PAGES_SCHEDULE, '{"phase": "pages"}'),
-                          "CollectSweepSchedule": ("kw-collector-sweep", SWEEP_SCHEDULE, '{"phase": "sweep"}')}
+                          "CollectSweepSchedule": ("kw-collector-sweep", SWEEP_SCHEDULE, '{"phase": "sweep"}'),
+                          **{k: (name, expr, '{"phase": "archive"}') for k, (name, expr) in ARCHIVE_SCHEDULES.items()}}
         for construct_id, (name, expression, payload) in collector_runs.items():
             scheduler.CfnSchedule(
                 self, construct_id,
