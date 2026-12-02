@@ -23,6 +23,19 @@ def _ok(html):
     return lambda url, **kw: FetchResult(html, None, 200)
 
 
+class _Clock:
+    """A run's clock that moves only when the run sleeps."""
+
+    def __init__(self, at):
+        self.at = at
+
+    def __call__(self):
+        return self.at
+
+    def sleep(self, s):
+        self.at += timedelta(seconds=s)
+
+
 def _archived(table):
     return [i for i in table.scan()["Items"] if i["PK"] == archive.ARCHIVE_PK]
 
@@ -59,7 +72,8 @@ def test_a_board_ends_when_a_page_brings_nothing_new_or_is_older_than_since(aws)
     out = archive.step(table, EE_TARGET, archive.states(table)["dept-ee"], later, lambda: later, _ok(EE_PAGE),
                        since=date(2020, 1, 1))
     assert out["status"] == "done" and out["reason"] == "end"  # the engine repeated its last page
-    assert archive.collect(later, table, fetch=_ok(""), rounds=1) != {"status": "all_done"}  # other boards still to go
+    c = _Clock(later)
+    assert archive.collect(later, table, fetch=_ok(""), clock=c, sleep=c.sleep, run_s=1) != {"status": "all_done"}  # other boards still to go
 
     other = aws["public"]
     other.delete_item(Key={"PK": archive.STATE_PK, "SK": "dept-ee"})
@@ -82,37 +96,36 @@ def test_collect_asks_each_server_once_and_stops_when_all_are_done(aws, monkeypa
         asked.append(url)
         return FetchResult("", None, 200)  # no rows: each first board ends at once
 
-    out = archive.collect(NOW, table, fetch=fetch, rounds=1)
+    c = _Clock(NOW)
+    out = archive.collect(NOW, table, fetch=fetch, clock=c, sleep=c.sleep, run_s=1)
     servers = {t.server for t in archive.targets()}
-    assert len(asked) == len(servers) == len(out) - 0
+    assert len(asked) == len(servers) == out["retry"]
     for source in [t.source for t in archive.targets()]:
         table.put_item(Item={"PK": archive.STATE_PK, "SK": source, "done": True})
     assert archive.collect(NOW + timedelta(minutes=2), table, fetch=fetch) == {"status": "all_done"}
 
 
-def test_two_rounds_thirty_seconds_apart_and_none_near_the_list_runs(aws):
-    table, asked, naps = aws["public"], [], []
+def test_a_run_asks_each_server_every_thirty_seconds_and_none_near_the_list_runs(aws):
+    table, asked = aws["public"], []
     t = [NOW]
 
     def fetch(url, **kw):
         asked.append((t[0], url))
-        return FetchResult(EE_PAGE if "ee.kw" in url else "", None, 200)
+        t[0] += timedelta(seconds=1)
+        return FetchResult(EE_PAGE.replace("UID=6", f"UID={len(asked)}6") if "ee.kw" in url else "", None, 200)
 
     def sleep(s):
-        naps.append(s)
         t[0] += timedelta(seconds=s)
 
     archive.collect(NOW, table, fetch=fetch, clock=lambda: t[0], sleep=sleep)
-    assert naps == [30.0]
     e1 = {b.host for b in deptboards.BOARDS if b.server == EE.server}
-    ee = [at for at, url in asked if url.split("/")[2] in e1]  # ei (empty: done), then ee
-    assert len(ee) == 2 and ee[1] - ee[0] == timedelta(seconds=30)  # the gate let the second through
+    times = [at for at, url in asked if url.split("/")[2] in e1]
+    assert len(times) == 2 and timedelta(seconds=30) <= times[1] - times[0] < timedelta(seconds=33)
     assert politeness.state(table, EE.server)["archive_day_count"] == 2
     asked.clear()
     quiet = NOW + timedelta(minutes=7)  # 01:08 KST
     assert archive.collect(quiet, table, fetch=fetch, clock=lambda: quiet, sleep=sleep) == {"quiet": True}
     assert asked == []
-
 
 def test_the_collector_runs_the_archive_phase(aws, monkeypatch):
     monkeypatch.setattr(collector.params, "is_true", lambda name: True)

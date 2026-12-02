@@ -8,8 +8,8 @@ Discord, no reminder or extraction ever sees it: rows live under their own parti
 dispatcher, the sweep, the page runs and latest() never query. Only search (public_data.search) and get()
 add them, marked archived.
 
-Runs as the collector's "archive" phase (infra: every minute 1-7 of every ten, all day), two rounds 30 s apart
-(GAP: the owner's call, 2026-12-02; the list runs keep their minute). Every other run on these servers starts on
+Runs as the collector's "archive" phase (infra: every minute 1-7 of every ten, all day); each run stays about
+50 s and asks each server again as soon as its gate opens, every 30 s (GAP: the owner's call, 2026-12-02). Every other run on these servers starts on
 a minute ending in 0, and no archive request starts from minute 8, so the collector (concurrency 1) is free then. Each request asks the server's gate (pool "archive": its own day count, a 30 s gap, the same
 cool-down and off switch), so a server sees at most two archive requests a minute and only while no
 collector needs it. Same kill switch as the collector. A board is done when a page brings
@@ -52,7 +52,9 @@ FAILS_TO_END = 3  # empty or broken pages in a row before a board counts as ende
 MAX_ERRORS = 5  # a board whose step keeps raising is left alone after this many
 DAILY_CAP = 1200  # archive requests a server a day: a safety stop (two a minute, 7 minutes in 10, is 2016)
 GAP = timedelta(seconds=30)  # between two archive requests to one server (the owner's call, 2026-12-02)
-ROUNDS = 2  # a run (one a minute) asks each server twice, GAP apart
+RUN_S = 50  # a run (one a minute) keeps asking for this long; the next one starts at the next minute
+POLL_S = 2  # how often a run looks again while every gate is still closed
+MAX_LOOPS = 200  # a safety stop for a run whose clock doesn't move
 QUIET_FROM_MINUTE = 8  # of every ten: no archive request starts from here until the next list run is over
 MAX_PAGES = 1500  # a safety stop for a board whose pages never end (logged)
 
@@ -262,22 +264,29 @@ def _waiting(table, source: str, now: datetime) -> bool:
 
 
 def collect(now: datetime, table, fetch=fetch_list_page, clock: Callable[[], datetime] | None = None,
-            time_left: Callable[[], float] | None = None, since: date = SINCE, rounds: int = ROUNDS,
+            time_left: Callable[[], float] | None = None, since: date = SINCE, run_s: float = RUN_S,
             sleep: Callable[[float], None] = time.sleep) -> dict[str, object]:
-    """ROUNDS rounds GAP apart; each round asks every server whose boards aren't done (and that isn't paused
-    after a block) for one page of its first unfinished board (targets() order, so a board finishes before
-    the next starts). A board the live collector backs off, or one that keeps raising, is skipped."""
+    """For run_s seconds (a run a minute), ask each server whose boards aren't done (and that isn't paused after
+    a block) for a page of its first unfinished board as soon as its gate lets it (every GAP): targets() order,
+    so a board finishes before the next starts. A board the live collector backs off, or one that keeps
+    raising, is skipped."""
     clock = clock or (lambda: now)
+    start, began = clock(), time.monotonic()
     out: dict[str, object] = {}
+    counts: dict[str, int] = {}
+    loops = 0
     _REMOVED.clear()
-    for r in range(rounds):
-        if r:
-            sleep(GAP.total_seconds())
-        if _quiet(clock()):
+    while True:
+        at = clock()
+        if _quiet(at):
             out.setdefault("quiet", True)
             break
+        loops += 1
+        elapsed = max((at - start).total_seconds(), time.monotonic() - began)
+        if elapsed >= run_s or loops > MAX_LOOPS or (time_left is not None and time_left() < WORST_CASE_S + 5):
+            break
         done = states(table)
-        stamp = int(clock().timestamp())
+        stamp = int(at.timestamp())
         by_server: dict[str, Target] = {}
         left = False
         for t in targets():
@@ -287,25 +296,32 @@ def collect(now: datetime, table, fetch=fetch_list_page, clock: Callable[[], dat
             left = True
             if t.server in by_server or int(done.get(f"server#{t.server}", {}).get("paused_until", 0)) > stamp:
                 continue
-            if int(st.get("errors", 0)) >= MAX_ERRORS or _waiting(table, t.source, clock()):
+            if int(st.get("errors", 0)) >= MAX_ERRORS or _waiting(table, t.source, at):
                 continue
             by_server[t.server] = t
         if not left:
             return out or {"status": "all_done"}
+        asked = False
         for server, target in by_server.items():
-            key = f"{server}#{r}"
-            if _quiet(clock()) or (time_left is not None and time_left() < WORST_CASE_S + GAP.total_seconds()):
-                out[key] = {"status": "skipped", "reason": "no_time"}
-                continue
+            if int(politeness.state(table, server).get("next_at", 0)) > int(clock().timestamp()):
+                continue  # its gate isn't free yet: next loop
+            asked = True
             try:
-                out[key] = step(table, target, done.get(target.source, {}), now, clock, fetch, since)
+                result = step(table, target, done.get(target.source, {}), now, clock, fetch, since)
             except Exception as e:  # noqa: BLE001 - one server's trouble must not cost the others their turn
                 log("archive_error", source=target.source, error=e.__class__.__name__)
                 metrics(ArchiveError=1)  # not CollectorCodeError: a stuck board must not page every minute
                 table.update_item(Key=_state_key(target.source), UpdateExpression="ADD errors :one",
                                   ExpressionAttributeValues={":one": 1})
-                out[key] = {"status": "error"}
-    log("archive_run", **{s: str(v.get("status")) for s, v in out.items() if isinstance(v, dict)})
+                result = {"status": "error"}
+            status = str(result.get("status"))
+            counts[status] = counts.get(status, 0) + 1
+            if _quiet(clock()):
+                break
+        if not asked:
+            sleep(POLL_S)
+    out.update(counts)
+    log("archive_run", **{k: v for k, v in out.items()})
     return out
 
 
