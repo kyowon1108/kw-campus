@@ -218,3 +218,137 @@ def test_only_sure_fully_read_facts_are_served_and_only_a_deadline_is_called_one
     assert rows["4"]["read"] == {"status": "partial", "missing": ["images"]}
     assert ids(public_data.latest(table, open_only=True)) == ["6", "5", "1"]
     assert ids(public_data.search(table, "12학점")) == ["6", "5", "2", "1"]  # unsure facts aren't searched either
+
+
+# The nine titles and 21 student queries of the search audit: 13 found nothing when every word had to be in a title.
+STUDENT_TITLES = {
+    1: "수강포기 신청 안내", 2: "동계 계절학기 수강신청 안내", 3: "운해장학재단 장학생 선발 안내",
+    4: "국가장학금 2차 신청 안내", 5: "국가근로장학생 모집", 6: "수강신청 정정 안내", 7: "취득학점포기",
+    8: "다전공(복수전공, 부전공) 신청", 9: "일반휴학 및 복학 신청",
+}
+STUDENT_QUERIES = {  # query: the title it is about
+    "드랍": 1, "드랍 언제까지": 1, "수강 포기 기간": 1, "계절학기 신청 기간": 2, "운해 장학금": 3, "운해장학 작년": 3,
+    "국장": 4, "근장": 5, "수강정정": 6, "정정 기간": 6, "복전": 8, "휴학신청": 9, "휴학 신청 언제": 9,
+    "수강포기": 1, "계절 신청": 2, "운해 장학": 3, "국가장학금 2차": 4, "국가근로": 5, "학점포기": 7,
+    "복수전공 신청": 8, "휴학": 9,
+}
+
+
+@pytest.fixture
+def student_titles(table):
+    for i, title in STUDENT_TITLES.items():
+        put(table, "kw-notice", i, title, "academic", posted=f"2026-10-{10 + i:02d}")
+    return table
+
+
+@pytest.mark.parametrize("query", STUDENT_QUERIES)
+def test_student_phrasing_finds_the_notice_first(student_titles, query):
+    info = public_data.search_info(student_titles, query, relax=True)
+    assert ids(info["notices"])[:1] == [str(STUDENT_QUERIES[query])], info
+
+
+def test_the_audit_zeros_are_relaxed_and_say_how(student_titles):
+    info = public_data.search_info(student_titles, "드랍 언제까지", relax=True)
+    assert info["relaxed"] and info["query_used"] == ["드랍(수강포기/수강철회)"] and info["dropped"] == ["언제까지"]
+    assert info["topic"] == "수강포기"
+    assert public_data.search_info(student_titles, "운해장학 작년", relax=True)["last_year"]
+    exact = public_data.search_info(student_titles, "국가장학금 2차", relax=True)
+    assert ids(exact["notices"]) == ["4"] and exact == {"notices": exact["notices"], "relaxed": False,
+                                                        "query_used": ["국가장학금(국가장학)", "2차"], "dropped": [],
+                                                        "last_year": False, "topic": "국가장학"}
+
+
+def test_exact_matches_always_come_first(table):
+    put(table, "kw-notice", 1, "수강정정 기간 안내", "academic", posted="2026-10-01")  # exact, older
+    put(table, "kw-notice", 2, "2학기 수강신청 정정 안내", "academic", posted="2026-11-01")  # only via the synonym
+    info = public_data.search_info(table, "수강정정", relax=True)
+    assert ids(info["notices"]) == ["1", "2"] and info["relaxed"]
+    assert [r.get("match") for r in info["notices"]] == [None, "relaxed"]  # a caller that re-sorts can tell
+    assert ids(public_data.search(table, "수강정정")) == ["1"]  # internal callers: exact only, as before
+    for i in range(3, 6):
+        put(table, "kw-notice", i, f"수강정정 {i}차 안내", "academic", posted="2026-09-01")
+    public_data.clear_cache()
+    enough = public_data.search_info(table, "수강정정", relax=True)  # three or more exact hits: nothing else is added
+    assert ids(enough["notices"]) == ["1", "5", "4", "3"] and not enough["relaxed"]
+
+
+def test_relaxed_search_still_needs_every_word_of_a_short_query(table):
+    put(table, "kw-notice", 1, "운해장학재단 장학생 선발 안내", "registration-scholarship")
+    put(table, "kw-notice", 2, "교내 장학금 안내", "registration-scholarship")
+    assert ids(public_data.search(table, "운해 장학금", relax=True)) == ["1"]
+    assert public_data.search(table, "해동 장학금", relax=True) == []  # not every 장학 notice for a name we lack
+    zero = public_data.search_info(table, "운해장학재단 2019", relax=True)
+    assert zero["notices"] == [] and not zero["relaxed"] and zero["query_used"] == ["운해장학재단", "2019"]
+
+
+def test_longer_queries_rank_by_words_matched(table):
+    put(table, "kw-notice", 1, "전자공학과 졸업작품 전시회", "academic", posted="2026-11-03")
+    put(table, "kw-notice", 3, "졸업작품 전시회 안내", "academic", posted="2026-11-04")  # one word of three
+    put(table, "kw-notice", 2, "전자공학과 졸업작품 심사 일정", "academic", posted="2026-10-01")
+    rows = public_data.search(table, "전자공 졸작 심사", relax=True)
+    assert ids(rows) == ["2", "1"]  # all three words, then two of three; one of three is too few
+
+
+def test_department_abbreviations_and_board_names(table):
+    put(table, "aicon", 1, "졸업논문 제출 안내", "dept-aicon", department="컴퓨터정보공학부")
+    put(table, "dept-ee", 2, "장학생 선발 안내", "dept-ee", department="")
+    assert ids(public_data.search(table, "컴정공 졸논", relax=True)) == ["aicon-1"]
+    assert ids(public_data.search(table, "전자공 장학", relax=True)) == ["dept-ee-2"]  # the board's own name counts
+
+
+def test_until_and_year_bound_the_posted_date(table):
+    put(table, "kw-notice", 1, "국가장학금 2차 신청 안내", "registration-scholarship", posted="2026-08-20")
+    put(table, "kw-notice", 2, "국가장학금 2차 신청 안내(2025)", "registration-scholarship", posted="2025-08-21")
+    put(table, "kw-notice", 3, "국가장학금 2차 신청 안내(2024)", "registration-scholarship", posted="2024-08-22")
+    assert ids(public_data.search(table, "국가장학금 2차", relax=True)) == ["1", "2", "3"]
+    assert ids(public_data.search(table, "국가장학금 2차", year=2025, relax=True)) == ["2"]
+    assert ids(public_data.search(table, "국가장학금 2차", until=date(2025, 12, 31), relax=True)) == ["2", "3"]
+    assert ids(public_data.search(table, "국장", year=2024, relax=True)) == ["3"]
+    assert ids(public_data.latest(table, None, 10, year=2025)) == ["2"]
+    assert ids(public_data.search(table, "국가장학금", since=date(2025, 6, 1), year=2025, relax=True)) == ["2"]
+
+
+def test_departments_without_a_collected_board_are_not_unknown(table):
+    for name in ("수학과", "환경공학과", "지능형로봇학과", "자연과학대학"):
+        with pytest.raises(public_data.NotCollected) as caught:
+            public_data.search(table, "장학", name, relax=True)
+        assert "수집하지 않아요" in caught.value.message
+    with pytest.raises(public_data.NotCollected) as college:
+        public_data.latest(table, "공과대학")
+    as_dict = college.value.as_dict()
+    assert as_dict["error"] == "unknown_category" and as_dict["reason"] == "not_collected"  # old kw-mcp still reads it
+    assert as_dict["boards"] == ["건축공학과", "화학공학과", "건축학과"]
+    assert "건축공학과" in as_dict["message"]
+    with pytest.raises(public_data.UnknownCategory) as other:
+        public_data.search(table, "x", "없는분류", relax=True)
+    assert not isinstance(other.value, public_data.NotCollected)
+    assert public_data.resolve_category("정보융합학부") == {"dept-aicon"}  # a department with a college board is fine
+
+
+def test_relaxed_search_scans_a_large_archive_quickly(table, monkeypatch):
+    rows = [{"post_id": str(i), "title": f"{i}번 학과 행사 안내", "department": "교육지원팀", "category": "학사",
+             "category_id": "academic", "posted_date": "2025-01-01", "pinned": False, "url": "u",
+             "_source": "kw-notice"} for i in range(20000)]
+    rows[12345]["title"] = "수강신청 정정 안내"
+    monkeypatch.setattr(public_data, "notices", lambda *a, **k: rows)
+    started = time.perf_counter()
+    assert ids(public_data.search(table, "수강정정 언제", relax=True)) == ["12345"]
+    assert time.perf_counter() - started < 1.0
+
+
+def test_alternatives_are_kept_narrow():
+    from kwcampus.search_terms import plan
+
+    assert plan("성적 이의신청").used() == ["성적", "이의신청"]  # 성적 is its own word, not 이의신청's synonym too
+    assert plan("마이크로").used() == ["마이크로(마이크로전공)"]  # not 마이크 + 로
+    assert "공결" not in plan("예비군").used()[0] and "등록" not in plan("등록금").groups[0].alternatives
+    assert plan("장학금이 언제").groups[0].alternatives[:2] == ("장학금이", "장학금")
+    general = plan("학사 일정 언제")  # 학사 alone would match the whole 학사 board
+    assert general.used() == ["학사", "일정"] and general.dropped == ("언제",)
+    assert plan("휴학 기간 언제").used() == ["휴학"]
+
+
+def test_a_generic_word_with_a_title_word_needs_both(table):
+    put(table, "kw-notice", 1, "2026학년도 학사 일정 안내", "academic", posted="2026-10-01")
+    put(table, "kw-notice", 2, "도서관 휴관 안내", "academic")
+    assert ids(public_data.search(table, "학사 일정 언제", relax=True)) == ["1"]

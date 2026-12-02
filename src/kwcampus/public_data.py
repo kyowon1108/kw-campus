@@ -25,7 +25,11 @@ its facts even if some images or files were skipped (complete, body_only, privac
 pending one, and one whose facts are unsure, has the title, link and dates only (no "extracted", no "deadline").
 A date or amount only a poster gave carries "from_image": true (a deadline) or "amount_from_image": true. Rows without them keep their old shape.
 open_only / deadline_after keep only notices whose deadline is today or later (KST) / on or after a day.
-search also looks in those facts as served (masked), title and department matches first.
+search also looks in those facts as served (masked), title and department matches first. When the words match
+fewer than FEW rows as written, it also reads them the way students write them (search_terms: synonyms, words run
+together, question words dropped) and adds those rows after the exact ones; search_info says how.
+until / year bound the posted date (and bring in the archived rows, 2022-03 onward). A department or college whose
+board is not collected (NOT_COLLECTED) is refused with NotCollected, not the generic UnknownCategory.
 """
 
 from __future__ import annotations
@@ -38,7 +42,15 @@ from datetime import UTC, date, datetime
 from boto3.dynamodb.conditions import Key
 from kw_mcp.combined import COLLEGE_OF_DEPARTMENT
 
-from kwcampus import archive, deptboards, extract, smallboards, wixfeeds, wwwboards
+from kwcampus import (
+    archive,
+    deptboards,
+    extract,
+    search_terms,
+    smallboards,
+    wixfeeds,
+    wwwboards,
+)
 from kwcampus.config import KST, NOTICE_SOURCE
 from kwcampus.kwnotice.redaction import redact_text
 from kwcampus.routing import CATEGORY_LABEL, QUIET_CATEGORIES
@@ -49,6 +61,8 @@ ARCHIVE_CACHE_S = 600  # the archive grows only at night, a page at a time
 # Copies of one notice posted by several boards within this many days fold into one result.
 CROSS_POST_DAYS = 7
 MAX_LIMIT = 50  # rows one answer carries
+# Fewer exact matches than this and search also reads the query the way students write it (search_terms).
+FEW = 3
 # The department boards' own cap (/api/notices with a 학과 category, the bridge's my_notices): the
 # student's department is picked out of these afterwards, so 50 rows over 26 boards ran out too soon.
 DEPARTMENT_LIMIT = 200
@@ -96,6 +110,34 @@ class UnknownCategory(ValueError):
 
     def as_dict(self) -> dict[str, object]:
         return {"error": "unknown_category", "category": self.category, "valid": self.valid}
+
+
+# Departments and colleges students ask for whose boards are not collected (no board, or one we don't read):
+# a category naming one gets NotCollected, not the long list of UnknownCategory.
+NOT_COLLECTED = frozenset({
+    "환경공학과", "수학과", "전자바이오물리학과", "국제학부", "정보콘텐츠학과", "자산관리학과", "지능형로봇학과",
+    "공과대학", "자연과학대학", "정책법학대학", "산학협력단", "광운대신문"})
+
+
+class NotCollected(UnknownCategory):
+    """A department or college whose board is not collected. Caught wherever UnknownCategory is."""
+
+    def __init__(self, category: str):
+        name = "".join(category.split())
+        self.category = category
+        self.valid = valid_labels()
+        # A college without a board of its own: the boards of its departments that are collected.
+        self.boards = [d for d, college in COLLEGE_OF_DEPARTMENT.items()
+                       if college == name and d in DEPARTMENT_OF.values()]
+        self.message = f"{name} 게시판은 수집하지 않아요. 학과·단과대 홈페이지 공지를 직접 확인해 주세요."
+        if self.boards:
+            self.message += f" 이 단과대의 {', '.join(self.boards)} 게시판은 category로 찾을 수 있어요."
+        ValueError.__init__(self, f"not_collected: {self.message}")
+
+    def as_dict(self) -> dict[str, object]:
+        # "error" stays unknown_category so a kw-mcp that predates "reason" still answers as before.
+        return {**super().as_dict(), "reason": "not_collected", "message": self.message,
+                **({"boards": self.boards} if self.boards else {})}
 
 
 def valid_labels() -> list[str]:
@@ -167,6 +209,8 @@ def resolve_category(value: str | None) -> frozenset[str] | None:
         each = {ids for word in words if (ids := _resolve_one(word))}
         if len(each) == 1:
             return each.pop()
+    if (name := "".join(v.split())) in NOT_COLLECTED or any(word in NOT_COLLECTED for word in words):
+        raise NotCollected(name if name in NOT_COLLECTED else next(w for w in words if w in NOT_COLLECTED))
     raise UnknownCategory(v)
 
 
@@ -315,15 +359,17 @@ def public_view(item: dict) -> dict:
 
 
 def _filter(rows: Iterable[dict], category: str | Iterable[str] | None, since: date | None, quiet: bool = True,
-            sources: Iterable[str] | None = None, deadline_from: date | None = None) -> list[dict]:
+            sources: Iterable[str] | None = None, deadline_from: date | None = None,
+            until: date | None = None) -> list[dict]:
     """quiet=False leaves out the FAQ (reference pages, never announced) unless asked for by category.
     sources keeps only rows of those sources ("kw-notice" is the main board). deadline_from keeps only
-    rows whose deadline falls on that day or later. Departments without a board of their own (departments_of)
+    rows whose deadline falls on that day or later; until keeps rows posted on that day or before. Departments without a board of their own (departments_of)
     keep their rows and the college-wide ones of their college's board."""
     ids = _category_ids(category)
     departments = departments_of(category) if isinstance(category, str) else frozenset()
     wanted = frozenset(sources) if sources is not None else None
     after = deadline_from.isoformat() if deadline_from else None
+    last = until.isoformat() if until else None
     out = []
     for r in rows:
         if wanted is not None and r.get("_source", NOTICE_SOURCE) not in wanted:
@@ -335,6 +381,8 @@ def _filter(rows: Iterable[dict], category: str | Iterable[str] | None, since: d
         if ids is None and not quiet and r.get("category_id") in QUIET_CATEGORIES:
             continue
         if since and r["posted_date"] < since.isoformat():
+            continue
+        if last and r["posted_date"] > last:
             continue
         if after and not (r.get("deadline") and str(r["deadline"]["at"])[:10] >= after):
             continue
@@ -407,11 +455,14 @@ def _deadline_from(deadline_after: date | None, open_only: bool) -> date | None:
 
 def latest(table, category: str | Iterable[str] | None = None, limit: int = 10, include_pinned: bool = True,
            since: date | None = None, sources: Iterable[str] | None = None, max_limit: int = MAX_LIMIT, *,
-           deadline_after: date | None = None, open_only: bool = False) -> list[dict]:
-    """Newest notices. Every filter (category, since, sources, pinned, deadline) applies before the limit,
-    which is at most max_limit (MAX_LIMIT; DEPARTMENT_LIMIT for the department boards' own queries)."""
-    rows = _filter(notices(table), category, since, quiet=False, sources=sources,
-                   deadline_from=_deadline_from(deadline_after, open_only))
+           deadline_after: date | None = None, open_only: bool = False, until: date | None = None,
+           year: int | None = None) -> list[dict]:
+    """Newest notices. Every filter (category, since, until, year, sources, pinned, deadline) applies before the
+    limit, which is at most max_limit (MAX_LIMIT; DEPARTMENT_LIMIT for the department boards' own queries).
+    The archive is read only when until or year is given (older rows are what is asked for then)."""
+    since, until = _window(since, until, year)
+    rows = _filter(notices(table, with_archive=until is not None), category, since, quiet=False, sources=sources,
+                   deadline_from=_deadline_from(deadline_after, open_only), until=until)
     if not include_pinned:
         rows = [r for r in rows if not r["pinned"]]
     return _limited(rows, limit, max_limit)
@@ -419,13 +470,32 @@ def latest(table, category: str | Iterable[str] | None = None, limit: int = 10, 
 
 def search(table, query: str, category: str | Iterable[str] | None = None, since: date | None = None,
            limit: int = 20, sources: Iterable[str] | None = None, max_limit: int = MAX_LIMIT, *,
-           deadline_after: date | None = None, open_only: bool = False) -> list[dict]:
+           deadline_after: date | None = None, open_only: bool = False, until: date | None = None,
+           year: int | None = None, relax: bool = False) -> list[dict]:
+    """The rows of search_info: what internal callers (the bridge, the Discord side) use. Exact matches only
+    unless relax is asked for."""
+    return search_info(table, query, category, since, limit, sources, max_limit, deadline_after=deadline_after,
+                       open_only=open_only, until=until, year=year, relax=relax)["notices"]
+
+
+def search_info(table, query: str, category: str | Iterable[str] | None = None, since: date | None = None,
+                limit: int = 20, sources: Iterable[str] | None = None, max_limit: int = MAX_LIMIT, *,
+                deadline_after: date | None = None, open_only: bool = False, until: date | None = None,
+                year: int | None = None, relax: bool = False) -> dict:
     """Notices that have every word of query in their title, department and read facts together (_facts_text);
-    those with every word in the title or department come first, each group newest first. Filters apply
-    before the limit."""
+    those with every word in the title or department come first, each group newest first. Filters (category,
+    since, until, year, sources, deadline) apply before the limit.
+
+    relax (only where the answer carries the hints: the search_notices tool, /api/notices?relax=1): with fewer
+    than FEW such rows, search_terms.plan reads the query the way students write it (synonyms, words run
+    together, question words dropped) and adds the rows that match that way after the exact ones (_relaxed),
+    each marked "match": "relaxed" so a caller that re-sorts can still tell them apart.
+    Returns {"notices": rows, "relaxed": bool}, and after a relaxed try also "query_used", "dropped",
+    "last_year" and "topic" (search_terms.Plan): relaxed is true when such rows were added."""
+    since, until = _window(since, until, year)
     terms = [t.casefold() for t in query.split() if t.strip()]
-    rows = _filter(notices(table, with_archive=bool(terms)), category, since, quiet=bool(terms), sources=sources,
-                   deadline_from=_deadline_from(deadline_after, open_only))
+    rows = _filter(notices(table, with_archive=bool(terms) or until is not None), category, since, quiet=bool(terms),
+                   sources=sources, deadline_from=_deadline_from(deadline_after, open_only), until=until)
     titled, by_facts = [], []
     for r in rows:
         head = (r["title"] + " " + r["department"]).casefold()
@@ -433,7 +503,49 @@ def search(table, query: str, category: str | Iterable[str] | None = None, since
             titled.append(r)
         elif all(t in head + " " + _facts_text(r) for t in terms):
             by_facts.append(r)
-    return _limited(titled + by_facts, limit, max_limit)
+    exact = titled + by_facts
+    info: dict = {"relaxed": False}
+    if relax and terms and len(exact) < FEW:
+        plan = search_terms.plan(query)
+        found = [{**r, "match": "relaxed"} for r in _relaxed(rows, plan, exact)]
+        info = {"relaxed": bool(found), "query_used": plan.used(), "dropped": list(plan.dropped),
+                "last_year": plan.last_year, "topic": plan.topic()}
+        exact += found
+    return {"notices": _limited(exact, limit, max_limit), **info}
+
+
+def _window(since: date | None, until: date | None, year: int | None) -> tuple[date | None, date | None]:
+    """since/until narrowed to one calendar year when year is given."""
+    if year is None:
+        return since, until
+    first, last = date(year, 1, 1), date(year, 12, 31)
+    return max(since or first, first), min(until or last, last)
+
+
+def _relaxed(rows: list[dict], plan: search_terms.Plan, exact: list[dict]) -> list[dict]:
+    """Rows the exact match missed that plan's groups find in the squeezed title, department and board name
+    (or read facts). With one or two groups every group must match; with more, all but one. Rows matching more
+    groups come first, then those matching the words as written, then those with the dropped question words,
+    then newest. When the exact match found anything, only rows matching every group are added."""
+    groups = plan.groups
+    if not groups:
+        return []
+    need = len(groups) if exact or len(groups) <= 2 else len(groups) - 1
+    seen = {id(r) for r in exact}
+    scored = []
+    for i, r in enumerate(rows):
+        if id(r) in seen:
+            continue
+        head = search_terms.squeeze(f"{r['title']} {r['department']} {r.get('category', '')}")
+        text = head + "\n" + search_terms.squeeze(_facts_text(r))
+        hit = [g for g in groups if any(a in text for a in g.alternatives)]
+        if len(hit) < need:
+            continue
+        own = sum(1 for g in hit if g.alternatives[0] in head)
+        bonus = sum(1 for w in plan.optional if w in head)
+        scored.append(((-len(hit), -own, -bonus, i), r))
+    scored.sort(key=lambda pair: pair[0])
+    return [r for _, r in scored]
 
 
 def _facts_text(row: dict) -> str:

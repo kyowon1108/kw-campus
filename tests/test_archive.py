@@ -1,4 +1,4 @@
-"""archive.py: older list pages, read once at night, found by search only."""
+"""archive.py: older list pages, read once, found by search only."""
 
 import importlib.util
 from datetime import UTC, date, datetime, timedelta
@@ -222,3 +222,49 @@ def test_a_page_of_pinned_rows_only_moves_on(aws):
     state = {}
     out = archive.step(table, EE_TARGET, state, NOW, lambda: NOW, _ok(pinned))
     assert out["status"] == "ok" and archive.states(table)["dept-ee"]["next_page"] == 3
+
+
+def test_a_transient_failure_pauses_the_archive_only_never_the_collectors(aws):
+    """A flaky old page (no connection, 5xx, a slow answer) must not cool the server down for the live list
+    runs: the archive keeps its own count and pause, doubling, and a good page clears it."""
+    table = aws["public"]
+    for n, reason in enumerate(("transport_failure", "server_error", "slow"), 1):
+        state = archive.states(table).get(f"server#{EE.server}", {})
+        at = NOW + timedelta(minutes=n)
+        out = archive.step(table, EE_TARGET, {}, at, lambda at=at: at,
+                           lambda url, r=reason, **kw: FetchResult(None, r, 503 if r == "server_error" else None),
+                           server_state=state)
+        assert out == {"status": "blocked", "source": "dept-ee", "reason": reason}
+        gate = politeness.state(table, EE.server)
+        assert "cooldown_until" not in gate and not gate.get("soft") and not gate.get("blocks")
+        paused = archive.states(table)[f"server#{EE.server}"]
+        wait = archive.SOFT_PAUSE_START * 2 ** (n - 1)
+        assert paused["soft"] == n and int(paused["paused_until"]) == int((at + wait).timestamp())
+        assert politeness.acquire(table, EE.server, at + timedelta(minutes=1), daily_cap=99).granted  # live run
+        table.update_item(Key={"PK": f"ORIGIN#{EE.server}", "SK": "STATE"}, UpdateExpression="REMOVE next_at")
+    later = NOW + timedelta(hours=8)
+    out = archive.step(table, EE_TARGET, {}, later, lambda: later, _ok(EE_PAGE), since=date(2020, 1, 1),
+                       server_state=archive.states(table)[f"server#{EE.server}"])
+    assert out["status"] == "ok" and "soft" not in archive.states(table)[f"server#{EE.server}"]
+
+
+def test_the_soft_pause_is_capped_and_skips_the_server_in_a_run(aws):
+    table = aws["public"]
+    table.put_item(Item={"PK": archive.STATE_PK, "SK": f"server#{EE.server}", "soft": 9, "paused_until": 0})
+    archive.step(table, EE_TARGET, {}, NOW, lambda: NOW, lambda url, **kw: FetchResult(None, "slow", None),
+                 server_state=archive.states(table)[f"server#{EE.server}"])
+    paused = archive.states(table)[f"server#{EE.server}"]
+    assert int(paused["paused_until"]) == int((NOW + archive.SOFT_PAUSE_MAX).timestamp())
+    asked = []
+    c = _Clock(NOW + timedelta(minutes=1))
+    archive.collect(c.at, table, fetch=lambda url, **kw: asked.append(url) or FetchResult("", None, 200), clock=c,
+                    sleep=c.sleep, run_s=1)
+    e1 = {b.host for b in deptboards.BOARDS if b.server == EE.server}
+    assert asked and not [u for u in asked if u.split("/")[2] in e1]
+
+
+def test_a_hard_block_still_cools_the_shared_gate(aws):
+    table = aws["public"]
+    archive.step(table, EE_TARGET, {}, NOW, lambda: NOW, lambda url, **kw: FetchResult(None, "rate_limit", 429))
+    gate = politeness.state(table, EE.server)
+    assert gate["blocks"] == 1 and int(gate["cooldown_until"]) > NOW.timestamp()

@@ -9,8 +9,9 @@ Every couple of hours a second www request reads the 취업게시판 or the FAQ,
 The page runs (event {"phase": "pages"}, 10 minutes after each daytime list run) read queued notice
 pages instead, one per server, and pull facts out of them (extract.py). Same kill switch. The night runs
 (event {"phase": "sweep"}, every night from 22:00) read again older notices with no finished read, from the
-day's leftover requests (sweep.py; also its own switch). The archive runs (event {"phase": "archive"}, evenings
-and nights) read older list pages, once, so search finds last year's notices too (archive.py).
+day's leftover requests (sweep.py; also its own switch). The archive runs (event {"phase": "archive"}, minutes
+1-7 of every ten, all day, every day) read older list pages, once, so search finds last year's notices too
+(archive.py).
 """
 
 from __future__ import annotations

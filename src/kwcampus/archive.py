@@ -12,7 +12,8 @@ Runs as the collector's "archive" phase (infra: every minute 1-7 of every ten, a
 50 s and asks each server again as soon as its gate opens, every 30 s (GAP: the owner's call, 2026-12-02). Every other run on these servers starts on
 a minute ending in 0, and no archive request starts from minute 8, so the collector (concurrency 1) is free then. Each request asks the server's gate (pool "archive": its own day count, a 30 s gap, the same
 cool-down and off switch), so a server sees at most two archive requests a minute and only while no
-collector needs it. Same kill switch as the collector. A board is done when a page brings
+collector needs it. A hard block (403, 429, a challenge) is recorded on that gate and pauses the archive there
+for PAUSE; a transient failure pauses only the archive (SOFT_PAUSE_START doubling), never the collectors. Same kill switch as the collector. A board is done when a page brings
 nothing older (past its last page some engines repeat the last page or show none) or its newest normal row
 is older than SINCE; a done board is never asked again. Once every board is done each run is a single
 DynamoDB read.
@@ -48,6 +49,11 @@ STATE_PK = "ARCHIVE#STATE"
 SINCE = date(2022, 3, 1)  # four school years back: what current students ask "last year" about
 KEEP = store.ARCHIVE_KEEP  # an archived row's ttl, from when it was read
 PAUSE = timedelta(days=7)  # the archive's own wait on a server after a hard block (403, 429, a challenge)
+# A transient failure (no connection, a timeout, a 5xx) pauses the archive alone on that server: this long the
+# first time, doubling up to SOFT_PAUSE_MAX. The shared gate is left alone, so the live collectors keep their turn.
+SOFT_PAUSE_START = timedelta(minutes=30)
+SOFT_PAUSE_MAX = timedelta(hours=6)
+TRANSIENT = frozenset({"transport_failure", "server_error", "slow"})
 FAILS_TO_END = 3  # empty or broken pages in a row before a board counts as ended
 MAX_ERRORS = 5  # a board whose step keeps raising is left alone after this many
 DAILY_CAP = 1200  # archive requests a server a day: a safety stop (two a minute, 7 minutes in 10, is 2016)
@@ -199,9 +205,22 @@ def _note_fail(table, source: str, state: dict, reason: str, page: int) -> dict[
     return {"status": "retry", "source": source, "reason": reason}
 
 
+def _soft_pause(table, server: str, now: datetime, reason: str, retry_after: int, server_state: dict) -> None:
+    """A transient failure seen by the archive: its own counter and pause (ARCHIVE#STATE server#<server>), never
+    the shared gate's cool-down, so a flaky old page can't hold back new-notice alerts."""
+    soft = int(server_state.get("soft", 0)) + 1
+    wait = min(SOFT_PAUSE_START * (2 ** (soft - 1)), SOFT_PAUSE_MAX)
+    if retry_after > 0:
+        wait = max(wait, min(timedelta(seconds=retry_after), PAUSE))
+    table.put_item(Item={**_pause_key(server), "paused_until": int((now + wait).timestamp()), "reason": reason,
+                         "soft": soft})
+
+
 def step(table, target: Target, state: dict, now: datetime, clock: Callable[[], datetime], fetch=fetch_list_page,
-         since: date = SINCE) -> dict[str, object]:
-    """One page of one board: ask the gate, read it, store its rows, move on or finish."""
+         since: date = SINCE, server_state: dict | None = None) -> dict[str, object]:
+    """One page of one board: ask the gate, read it, store its rows, move on or finish. `server_state` is the
+    archive's own item for the server (server#<server>: pause, transient failures in a row)."""
+    server_state = server_state or {}
     page = int(state.get("next_page", 2))
     if page > MAX_PAGES:
         log("archive_max_pages", source=target.source)
@@ -217,13 +236,17 @@ def step(table, target: Target, state: dict, now: datetime, clock: Callable[[], 
     result = fetch(url, encoding=encoding, errors="replace")
     rows = target.parse(result.html) if result.html else []
     reason = result.block_reason or (None if rows else empty_reason(result.html))
-    if reason in politeness.HARD or reason in ("transport_failure", "server_error", "slow"):
-        # the server's cool-down holds the collectors too; a hard block also pauses the archive on that
-        # server for PAUSE, so the archive never walks the server into being switched off
+    if reason in politeness.HARD:
+        # a hard block cools the server down for the collectors too (the server said so), and pauses the
+        # archive on that server for PAUSE, so the archive never walks the server into being switched off
         politeness.record_block(table, target.server, clock(), reason, result.retry_after)
-        if reason in politeness.HARD:
-            table.put_item(Item={**_pause_key(target.server), "paused_until": int((now + PAUSE).timestamp()),
-                                 "reason": reason})
+        table.put_item(Item={**_pause_key(target.server), "paused_until": int((now + PAUSE).timestamp()),
+                             "reason": reason})
+        metrics(ArchiveBlocked=1)
+        log("archive_blocked", source=target.source, page=page, reason=reason)
+        return {"status": "blocked", "source": target.source, "reason": reason}
+    if reason in TRANSIENT:
+        _soft_pause(table, target.server, now, reason, result.retry_after, server_state)
         metrics(ArchiveBlocked=1)
         log("archive_blocked", source=target.source, page=page, reason=reason)
         return {"status": "blocked", "source": target.source, "reason": reason}
@@ -231,6 +254,8 @@ def step(table, target: Target, state: dict, now: datetime, clock: Callable[[], 
         log("archive_empty", source=target.source, page=page, reason=reason)
         return _note_fail(table, target.source, state, reason, page)
     politeness.record_success(table, target.server)
+    if server_state.get("soft"):
+        table.update_item(Key=_pause_key(target.server), UpdateExpression="REMOVE soft")
     normal = [n for n in rows if not n.pinned]
     ids = sorted(str(n.duid) for n in rows)
     previous = set(state.get("prev_ids") or [])
@@ -307,7 +332,8 @@ def collect(now: datetime, table, fetch=fetch_list_page, clock: Callable[[], dat
                 continue  # its gate isn't free yet: next loop
             asked = True
             try:
-                result = step(table, target, done.get(target.source, {}), now, clock, fetch, since)
+                result = step(table, target, done.get(target.source, {}), now, clock, fetch, since,
+                              server_state=done.get(f"server#{server}", {}))
             except Exception as e:  # noqa: BLE001 - one server's trouble must not cost the others their turn
                 log("archive_error", source=target.source, error=e.__class__.__name__)
                 metrics(ArchiveError=1)  # not CollectorCodeError: a stuck board must not page every minute

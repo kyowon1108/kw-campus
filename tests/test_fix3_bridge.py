@@ -255,18 +255,18 @@ def test_search_notices_by_a_department_without_a_board(env):
     put(table, "dept-ee", 700, "전자공학과 졸업작품 발표회 안내", "dept-ee", "2026-11-04")
     public_data.clear_cache()
 
-    found = tool(c, token, "search_notices", query="", category="정보융합학부")["structuredContent"]["result"]
+    found = tool(c, token, "search_notices", query="", category="정보융합학부")["structuredContent"]["notices"]
     assert ids(found) == ["aicon-3524", "aicon-3510"]
     assert [r["department"] for r in found] == ["정보융합학부", "인공지능융합대학"]
     assert [r["category"] for r in found] == ["인공지능융합대학"] * 2
-    words = tool(c, token, "search_notices", query="졸업작품", category="정보 융합 학부")["structuredContent"]["result"]
+    words = tool(c, token, "search_notices", query="졸업작품", category="정보 융합 학부")["structuredContent"]["notices"]
     assert ids(words) == ["aicon-3524"]
     latest = tool(c, token, "latest_notices", category="정보융합학부")["structuredContent"]["result"]
     assert ids(latest) == ["aicon-3524", "aicon-3510"]
-    robots = tool(c, token, "search_notices", query="졸업작품", category="로봇학부")["structuredContent"]["result"]
+    robots = tool(c, token, "search_notices", query="졸업작품", category="로봇학부")["structuredContent"]["notices"]
     assert ids(robots) == ["aicon-3526"]
     # the college itself still gives every school's copy: one board posting one title per school is not folded
-    college = tool(c, token, "search_notices", query="졸업작품", category="인공지능융합대학")["structuredContent"]["result"]
+    college = tool(c, token, "search_notices", query="졸업작품", category="인공지능융합대학")["structuredContent"]["notices"]
     assert sorted(ids(college)) == ["aicon-3519", "aicon-3522", "aicon-3523", "aicon-3524", "aicon-3526"]
 
 

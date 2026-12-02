@@ -355,3 +355,70 @@ def test_a_pending_attachment_is_an_answer_not_an_error(env, monkeypatch):
     monkeypatch.setattr(bridge, "_agent_request", agent)
     out = tool(c, token, "my_attachment", course="데이터", title="10주차 자료")
     assert not out.get("isError") and out["structuredContent"] == pending
+
+
+# --- the connector names only its own tools ---------------------------------------------------------------
+
+def _tool_names(server) -> set[str]:
+    return {t.name for t in asyncio.run(server.list_tools())}
+
+
+def test_nothing_the_connector_says_names_a_tool_it_lacks(monkeypatch):
+    """The model on the connector only has the bridge's tools: INSTRUCTIONS, every tool description, school_guide's
+    notes (from kw_mcp.knowledge, written for the PC) and read_notice's rewritten refusals must not send it to
+    school_notices, read_school_notice or any other PC-only tool."""
+    import re
+
+    from kw_mcp import knowledge
+    from kw_mcp import notices as kw_notices
+    from kw_mcp import server as pc
+
+    from kwcampus.bridge import notice_reader
+
+    ours = _tool_names(bridge.mcp)
+    pc_only = _tool_names(pc.mcp) - ours
+    assert {"school_notices", "read_school_notice"} <= pc_only
+
+    monkeypatch.setattr(public_http, "find_notices", lambda *a, **k: [])
+    texts = {"INSTRUCTIONS": bridge.INSTRUCTIONS}
+    texts.update({t.name: t.description or "" for t in asyncio.run(bridge.mcp.list_tools())})
+    for question in ("복전 몇 학점?", "운해 장학 작년엔 언제였지", "zzqx 없는 말"):
+        texts[f"school_guide:{question}"] = repr(asyncio.run(bridge.school_guide(question)))
+    texts["guide notes"] = repr(bridge._bridge_guide({"note": knowledge.NO_MATCH_NOTE, "match_note": knowledge.WEAK_NOTE,
+                                                      "stale_note": knowledge.STALE_NOTE, "answers": []}))
+    for error in (kw_notices._off_list("rule.kw.ac.kr"), kw_notices.NoticeError("school_notices·my_notices 결과의 url")):
+        texts[f"read_notice:{error}"] = notice_reader._message(error, notice_reader.reason_code(error))
+    named = re.compile(r"(?<![A-Za-z0-9_])(" + "|".join(sorted(pc_only, key=len, reverse=True)) + r")(?![A-Za-z0-9_])")
+    found = {where: named.findall(text) for where, text in texts.items() if named.search(text)}
+    assert found == {}
+
+
+def test_school_guide_points_to_the_connectors_tools_on_weak_or_no_match(monkeypatch):
+    from kw_mcp import knowledge
+
+    monkeypatch.setattr(public_http, "find_notices", lambda *a, **k: [])
+    empty = asyncio.run(bridge.school_guide("zzqx 없는 말"))
+    assert not empty["answers"] and "school_notices" not in empty["note"]
+    assert bridge._bridge_guide({"note": "공지는 school_notices로 찾아 보세요.", "answers": []})["note"] == \
+        "공지는 search_notices로 찾아 보세요."
+    assert empty["next"] == bridge.GUIDE_NEXT and "academic_calendar" in empty["next"]
+    weak = bridge._bridge_guide({"answers": [{"id": "x"}], "match": "weak", "match_note": knowledge.WEAK_NOTE})
+    assert weak["next"] == bridge.GUIDE_NEXT
+    strong = bridge._bridge_guide({"answers": [{"id": "x"}], "match": "strong"})
+    assert "next" not in strong
+
+
+def test_instructions_split_scholarship_questions_and_keep_rule_links_cite_only():
+    lines = bridge.INSTRUCTIONS.splitlines()
+    guide = next(x for x in lines if "school_guide로 먼저" in x)
+    notices_line = next(x for x in lines if "read_notice로 본문" in x)
+    assert "장학 규정·자격" in guide
+    assert "학칙" not in notices_line and "장학 신청 날짜" in notices_line and "외부 장학재단" in notices_line
+    assert any("rule.kw.ac.kr" in x and "링크만" in x for x in lines)
+
+
+def test_my_academic_deadlines_lists_what_the_extension_lists():
+    doc = bridge.my_academic_deadlines.__doc__ or next(
+        t.description for t in asyncio.run(bridge.mcp.list_tools()) if t.name == "my_academic_deadlines")
+    for words in ("수강포기", "course_drop", "수업평가", "강의(중간) 평가", "다전공·주전공 선택"):
+        assert words in doc, words

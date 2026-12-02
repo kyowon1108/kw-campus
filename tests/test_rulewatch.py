@@ -89,11 +89,14 @@ def test_parsers_on_the_page_shapes():
 
 def test_the_watch_list_is_what_the_rules_and_the_knowledge_base_cite():
     rules = {w.url.rsplit("=", 1)[1] for w in rulewatch.WATCHES if w.kind == "rule"}
-    assert rules == {"21", "22", "95", "96", "216"}  # 학칙, 시행세칙, 다전공 내규 x2, 조기졸업 규정
+    # 학칙, 시행세칙, 다전공 내규 x2, 조기졸업, 장학, 수업 운영, 교환학생, 수강신청, 계절수업, 전과
+    assert rules == {"21", "22", "95", "96", "216", "114", "90", "79", "221", "188", "89"}
     pages = {w.url.rsplit("/", 1)[1] for w in rulewatch.WATCHES if w.kind == "page"}
     assert {"bachelor_info01.jsp", "bachelor_info07.jsp", "bachelor_info11.jsp", "bachelor_info12.jsp"} <= pages
     assert {"summary.jsp", "scholarship01.jsp", "scholarship02.jsp", "bachelor_info08.jsp",
             "bachelor_info03.jsp"} <= pages  # 장학, 휴학(학적변동), 수업
+    assert {"bachelor_info13.jsp", "bachelor_info05.jsp", "bachelor_info04.jsp", "certificate01.jsp"} <= pages
+    assert len(rules) > rulewatch.RULE_DAILY_CAP  # more than a Monday's share: they rotate
     assert len({w.id for w in rulewatch.WATCHES}) == len(rulewatch.WATCHES)
     for w in rulewatch.WATCHES:  # hand-checked robots records, nothing disallowed
         assert w.url.split("/")[2] in politeness.ROBOTS and politeness.robots_allows(w.url), w.url
@@ -101,7 +104,8 @@ def test_the_watch_list_is_what_the_rules_and_the_knowledge_base_cite():
 
 def test_the_first_run_only_records(watch):
     out = watch["run"]()
-    assert out["status"] == "ok" and out["recorded"] == len(rulewatch.WATCHES) - out.get("no_spare", 0)
+    left = out.get("no_spare", 0) + out.get("daily_cap", 0)
+    assert out["status"] == "ok" and out["recorded"] == len(rulewatch.WATCHES) - left
     assert watch["jobs"]() == []
     state = watch["public"].get_item(Key={"PK": "RULEWATCH#hakchik", "SK": "STATE"})["Item"]
     assert (int(state["seq_history"]), state["rev_date"], state["kind"]) == (675, "2026.10.28", "rule")
@@ -156,14 +160,15 @@ def test_requests_go_through_the_gate_a_minute_apart_regulations_first(watch):
         assert all(b - a >= politeness.MIN_INTERVAL for a, b in itertools.pairwise(times)), host
     www = politeness.state(watch["public"], NOTICE_HOST)
     rule = politeness.state(watch["public"], rulewatch.RULE_HOST)
-    assert int(rule["day_count"]) == 5 and rule["last_by"] == "rulewatch"
+    assert int(rule["day_count"]) == rulewatch.RULE_DAILY_CAP and rule["last_by"] == "rulewatch"
     assert int(www["day_count"]) == len([k for k in kinds if k == "page"])
 
 
 def test_www_takes_only_the_days_spare_and_the_rest_waits_for_next_week(watch):
     out = watch["run"]()
     pages = [w for w in rulewatch.WATCHES if w.kind == "page"]
-    assert out.get("no_spare", 0) >= 1 and out["recorded"] + out["no_spare"] == len(rulewatch.WATCHES)
+    assert out.get("no_spare", 0) >= 1
+    assert out["recorded"] + out["no_spare"] + out["daily_cap"] == len(rulewatch.WATCHES)
     asked = {url for url, _ in watch["site"].asked}
     left = [w for w in pages if w.url not in asked]
     assert left and len(left) == out["no_spare"]
@@ -191,7 +196,8 @@ def test_a_block_cools_the_server_down(watch):
     rule = politeness.state(watch["public"], rulewatch.RULE_HOST)
     assert int(rule["blocks"]) == 1 and int(rule["cooldown_until"]) > MONDAY_9.timestamp()
     assert len([u for u, _ in watch["site"].asked if "rule.kw.ac.kr" in u]) == 1  # nothing more there this run
-    assert out["forbidden"] == 5  # the blocked page, and the four regulations left for next week
+    rules = len([w for w in rulewatch.WATCHES if w.kind == "rule"])
+    assert out["forbidden"] == rules  # the blocked page, and the regulations left for next week
     assert out["recorded"] >= 1  # www, another server, goes on
 
 
@@ -223,3 +229,17 @@ def test_no_time_left_stops_before_a_request(watch, aws):
     gate = rulewatch._Gate(aws["public"], lambda: MONDAY_9, lambda s: None, lambda: 10.0, fetch=watch["site"])
     out = rulewatch.run(MONDAY_9, aws["public"], gate)
     assert watch["site"].asked == [] and out["no_time"] == len(rulewatch.WATCHES)
+
+
+def test_regulations_rotate_within_the_cap_so_each_is_checked_every_other_week(watch):
+    rules = [w for w in rulewatch.WATCHES if w.kind == "rule"]
+    first = watch["run"]()
+    asked = {url for url, _ in watch["site"].asked if "rule.kw.ac.kr" in url}
+    assert len(asked) == rulewatch.RULE_DAILY_CAP and first["daily_cap"] == len(rules) - rulewatch.RULE_DAILY_CAP
+    watch["now"][0] += timedelta(days=7)
+    watch["site"].asked.clear()
+    watch["run"]()
+    second = [url for url, _ in watch["site"].asked if "rule.kw.ac.kr" in url]
+    assert len(second) == rulewatch.RULE_DAILY_CAP
+    assert {w.url for w in rules} - asked <= set(second[:len(rules) - len(asked)])  # left over ones go first
+    assert asked | set(second) == {w.url for w in rules}

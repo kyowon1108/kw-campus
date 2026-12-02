@@ -4,7 +4,10 @@ Routes (everything else is 404):
   GET  /healthz                      readiness check for the adapter
   POST /c/<token>/mcp                MCP Streamable HTTP, stateless, JSON responses
   GET  /c/<token>/api/notices        JSON for the local kw-mcp (latest or ?q= search; ?source= boards;
-                                     ?open_only=true or ?deadline_after=YYYY-MM-DD: deadline not passed)
+                                     ?open_only=true or ?deadline_after=YYYY-MM-DD: deadline not passed;
+                                     ?until=YYYY-MM-DD, ?year=YYYY: posted by then / that year; ?relax=1: synonym
+                                     rows too, marked match: relaxed; a search adds relaxed/query_used,
+                                     or tried/next on no rows: search_hints)
   GET  /c/<token>/api/menu           cafeteria menu (?date=YYYY-MM-DD, default today KST)
   GET  /c/<token>/api/calendar       academic calendar (?from=&to=, default next 30 days)
 
@@ -23,7 +26,7 @@ from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 import boto3
-from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
@@ -94,23 +97,79 @@ def latest_notices(category: str | None = None, limit: int = 10, include_pinned:
         raise ToolError(str(e)) from None
 
 
+def _search(query: str, category: str | None, since: str | None, limit: int, open_only: bool,
+            deadline_after: str | None, until: str | None, year: int | None, relax: bool = False) -> dict[str, Any]:
+    if year is not None and not 1000 <= year <= 9999:
+        raise BadDate("year는 2025처럼 네 자리 연도여야 합니다.")
+    return public_data.search_info(_table(), query, category, _date(since, "since"), limit, open_only=open_only,
+                                   deadline_after=_date(deadline_after, "deadline_after"),
+                                   until=_date(until, "until"), year=year, relax=relax)
+
+
+def find_notices(query: str = "", category: str | None = None, since: str | None = None, limit: int = 20,
+                 open_only: bool = False, deadline_after: str | None = None, until: str | None = None,
+                 year: int | None = None) -> list[dict[str, Any]]:
+    """search_notices' rows alone, for the bridge's own reads (my_notices, school_guide's recent notices): exact
+    matches only (no synonym rows, which a caller re-sorting by deadline would mix in unmarked), no hints, and
+    nothing added to the request's log line (that line counts what the tool itself found)."""
+    return _search(query, category, since, limit, open_only, deadline_after, until, year)["notices"]
+
+
+def search_hints(info: dict[str, Any], query: str, *, category: str | None = None, dated: bool = False,
+                 year: int | None = None, guide: bool = True) -> dict[str, Any]:
+    """What a search answer adds to its rows: how a relaxed query was read, and on no rows at all, what was
+    tried and where to look next. guide: the server also has school_guide (the bridge and the PC do)."""
+    out: dict[str, Any] = {}
+    used = info.get("query_used") or []
+    if info.get("relaxed"):
+        out["relaxed"] = True
+        out["query_used"] = used
+        out["note"] = "단어가 그대로 다 들어간 공지가 적어 비슷한 말로도 찾았어요(query_used). 질문에 맞는 글만 쓰세요."
+    if info.get("dropped") and (info.get("relaxed") or not info["notices"]):
+        out["dropped"] = info["dropped"]
+    if info.get("last_year") and year is None and not dated:
+        last = datetime.now(UTC).astimezone(KST).year - 1
+        out["year_hint"] = f"작년 공지만 보려면 year={last}로 찾으세요."
+    if not info["notices"]:
+        out["tried"] = used or ([query] if query.strip() else [])
+        word = info.get("topic") or query.strip()
+        steps = [f'날짜는 academic_calendar(query="{word}")에서 찾아 보세요.']
+        if guide:
+            steps.append("규정·절차는 school_guide에서 찾아 보세요. 학칙 링크는 출처로만 적고 열지 마세요.")
+        if category:
+            steps.append("category를 빼면 다른 게시판도 찾아요.")
+        if dated or year is not None:
+            steps.append("since·until·year를 넓혀 보세요.")
+        out["next"] = "공지에서 못 찾았어요. 같은 말로 다시 찾지 말고 " + " ".join(steps)
+    return out
+
+
 @mcp.tool(annotations=READ_ONLY)
 def search_notices(query: str, category: str | None = None, since: str | None = None, limit: int = 20,
-                   open_only: bool = False, deadline_after: str | None = None) -> list[dict[str, Any]]:
-    """제목·부서와 공지 본문에서 읽어 둔 대상·자격·신청 방법·금액·마감·요약(extracted)에서 검색합니다. 띄어쓴 단어가 모두
-    들어간 공지만 찾고, 제목·부서에 모두 들어간 공지를 먼저 돌려줍니다. 결과가 비면 다른 말로 다시 찾으세요(예: 세부전공 →
-    전공 변경·전공배정, 드랍 → 수강포기). since는 YYYY-MM-DD(그날 이후 게시).
-    open_only=True면 마감이 오늘 이후인 공지만, deadline_after(YYYY-MM-DD)면 그날 이후 마감인 공지만 찾습니다.
-    2022년 3월 이후의 지난 공지도 찾습니다. archived: true인 결과는 지난 목록에서 찾은 글이라 제목·게시일·링크만 있으니,
-    게시일을 밝히고 올해 일정은 새 공지로 확인하라고 알리세요."""
+                   open_only: bool = False, deadline_after: str | None = None, until: str | None = None,
+                   year: int | None = None, ctx: Context | None = None) -> dict[str, Any]:
+    """공지 제목·부서와 본문에서 읽어 둔 대상·자격·신청 방법·금액·마감·요약(extracted)에서 찾아요. 단어가 모두 들어간
+    공지를 먼저 주고, 적으면 줄임말·붙여 쓴 말·비슷한 말(드랍 → 수강포기, 국장 → 국가장학, 휴학신청 → 휴학)로도 찾아
+    relaxed와 query_used로 알려 줘요. '언제', '기간', '작년' 같은 말은 빼고 찾아요. 같은 질문을 다른 말로 다시 찾지
+    마세요. notices가 비면 tried와 next를 보고 다른 도구로 넘어가세요.
+    since·until(YYYY-MM-DD)은 게시일 범위, year(예: 2025)는 그해 게시글이에요. 2022년 3월 이후 지난 공지도
+    찾으니 작년 일은 year=작년 연도나 until로 물어보세요. archived: true인 결과는 제목·게시일·링크만 있으니 게시일을
+    밝히고 올해 일정은 새 공지로 확인하라고 알려 주세요.
+    open_only=True면 마감이 오늘 이후인 공지만, deadline_after(YYYY-MM-DD)면 그날 이후 마감인 공지만 찾아요."""
+    if ctx is None:
+        # A direct Python call, not the tool (tests, scripts): the rows alone, without hints or a log note.
+        return find_notices(query, category, since, limit, open_only, deadline_after, until, year)  # type: ignore[return-value]
     try:
-        rows = public_data.search(_table(), query, category, _date(since, "since"), limit, open_only=open_only,
-                                  deadline_after=_date(deadline_after, "deadline_after"))
+        info = _search(query, category, since, limit, open_only, deadline_after, until, year, relax=True)
     except public_data.UnknownCategory as e:
-        note(why="unknown_category")
-        raise ToolError(str(e)) from None
-    note(n=len(rows), old=sum(1 for r in rows if r.get("archived")), words=len(query.split()))
-    return rows
+        note(why="not_collected" if isinstance(e, public_data.NotCollected) else "unknown_category")
+        raise ToolError(e.message if isinstance(e, public_data.NotCollected) else str(e)) from None
+    rows = info["notices"]
+    note(n=len(rows), old=sum(1 for r in rows if r.get("archived")), words=len(query.split()),
+         **({"relaxed": 1} if info["relaxed"] else {}))
+    hints = search_hints(info, query, category=category, dated=bool(since or until), year=year,
+                         guide=ctx.mcp_server is not mcp)  # school_guide is on the bridge, not here
+    return {"notices": rows, **hints}
 
 
 @mcp.tool(annotations=READ_ONLY)
@@ -212,12 +271,22 @@ def _notices_api(request: Request) -> JSONResponse:
         cap = public_data.DEPARTMENT_LIMIT if public_data.only_departments(q.get("category")) else public_data.MAX_LIMIT
         deadline = {"open_only": q.get("open_only", "false") == "true",
                     "deadline_after": _date(q.get("deadline_after"), "deadline_after")}
+        raw_year = q.get("year", "")
+        if raw_year and not (re.fullmatch(r"[0-9]{4}", raw_year) and int(raw_year) >= 1000):
+            return JSONResponse({"error": "bad_year", "expected": "YYYY"}, status_code=400)
+        dates = {"until": _date(q.get("until"), "until"), "year": int(raw_year) if raw_year else None}
+        hints: dict[str, Any] = {}
         if q.get("q"):
-            rows = public_data.search(table, q["q"], q.get("category"), _date(q.get("since"), "since"), limit,
-                                      sources=sources, max_limit=cap, **deadline)
+            info = public_data.search_info(table, q["q"], q.get("category"), _date(q.get("since"), "since"), limit,
+                                           sources=sources, max_limit=cap, **deadline, **dates,
+                                           relax=q.get("relax", "") in ("1", "true"))
+            rows = info["notices"]
+            hints = search_hints(info, q["q"], category=q.get("category"), year=dates["year"],
+                                 dated=bool(q.get("since") or dates["until"]))
         else:  # `since` must hold here too: kw-mcp's "new notices" ask without a query
             rows = public_data.latest(table, q.get("category"), limit, q.get("pinned", "true") != "false",
-                                      _date(q.get("since"), "since"), sources=sources, max_limit=cap, **deadline)
+                                      _date(q.get("since"), "since"), sources=sources, max_limit=cap, **deadline,
+                                      **dates)
     except public_data.UnknownCategory as e:
         return JSONResponse(e.as_dict(), status_code=400)
     except BadDate:
@@ -225,7 +294,7 @@ def _notices_api(request: Request) -> JSONResponse:
     # max_limit: the cap this answer was cut at, so kw-mcp says "older posts may be missing" only when
     # the rows actually reached it (it can't tell 50 posts from a cut at 50 otherwise).
     return JSONResponse({"notices": rows, "max_limit": cap, "source": "광운대 공개 공지(메인·학과·취업 게시판)",
-                         "unofficial": True})
+                         "unofficial": True, **hints})
 
 
 def build_app():

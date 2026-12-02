@@ -177,3 +177,23 @@ def test_privacy_page_has_the_article_30_items(client):
     assert "간편 연결" not in page and "비밀번호를 승인 페이지" not in page  # that mode is gone
     assert "따로 저장하지 않습니다" in page  # Discord roles live only in Discord (invites are another paragraph)
     assert "초대해 준 사람에게" not in page  # a named contact instead
+
+
+def test_privacy_page_tells_the_archive_as_the_code_runs_it():
+    """The one-off archive of older list pages (archive.py) and the archive copy of every notice (store.py):
+    what is read, when, how far apart, how many a day, the pause on a block and how long copies stay, each
+    figure from the constant that enforces it."""
+    from kwcampus import archive
+    from kwcampus.store import ARCHIVE_KEEP
+
+    page = install.privacy_page()
+    para = page.split("<b>지난 공지 보관(한 번만)</b>")[1].split("</p>")[0]
+    assert archive.GAP == __import__("datetime").timedelta(seconds=30) and archive.DAILY_CAP == 1200
+    for needed in ("2쪽부터", f"{archive.SINCE.year}년 {archive.SINCE.month}월", "제목·게시일·부서·링크만",
+                   "본문과 첨부는 열지 않습니다", "요일·시간과 관계없이", f"1~{archive.QUIET_FROM_MINUTE - 1}분",
+                   f"{int(archive.GAP.total_seconds())}초 이상", f"하루 {archive.DAILY_CAP}번",
+                   f"{archive.PAUSE.days}일 쉽니다", f"{ARCHIVE_KEEP.days // 365}년 동안", "다시 읽지 않습니다"):
+        assert needed in para, needed
+    row = re.search(r"<tr><td>학교 공지 보관본(.*?)</tr>", page).group(1)
+    assert f"{ARCHIVE_KEEP.days // 365}년" in row and "가림" in row
+    assert "아래 지난 공지 보관은 따로" in page and "__" not in page

@@ -362,7 +362,7 @@ def test_answer_stays_under_the_payload_limit(env, school):
 
 def test_instructions_point_school_questions_here():
     line = next(x for x in bridge.INSTRUCTIONS.splitlines() if "read_notice" in x)
-    assert "search_notices" in line and "학칙" in line and "장학" in line
+    assert "search_notices" in line and "장학" in line and "학칙" not in line  # rule.kw.ac.kr is cite-only
     assert "웹 검색" in bridge.INSTRUCTIONS
 
 
@@ -380,3 +380,89 @@ def test_alumni_alias_links_are_read_from_the_sites_https_name(env, school):
     blocks = asyncio.run(notice_reader.read_notice(url="http://dongmoon.kw.ac.kr/bbs/board.php?bo_table=notice&wr_id=86"))
     assert json.loads(blocks[0].text)["title"] == "2026년도 광운대학교 총동문회 장학생 선발 안내"
     assert [str(r.url) for r in school.requests] == [ALUMNI_POST_URL]
+
+
+# --- why a read was refused: a code in the request's log line ----------------------------------------------
+
+def _why(**kwargs) -> str:
+    from kwcampus import obs
+
+    notes, token = obs.start_notes()
+    try:
+        with pytest.raises(ToolError):
+            asyncio.run(notice_reader.read_notice(**kwargs))
+    finally:
+        obs._NOTES.reset(token)
+    return notes["why"]
+
+
+def test_every_refusal_logs_its_own_reason_code(env, school):
+    """A refusal used to log "refused" or "NoticeError" whatever happened: each path now has its own code, and the
+    log line carries codes and a host only, never the address or the sentence."""
+    from kwcampus import obs
+
+    assert _why(url="https://www.other-university.ac.kr/notice/1") == "off_list"
+    rule_why = _why(url="https://rule.kw.ac.kr/lmxsrv/law/lawFullContent.do?SEQ=21")
+    assert rule_why in ("off_list", "link_only")  # link_only once kw_mcp names the link-only sites
+    assert _why(url=WIX_URL + "?lightbox=1") == "robots"
+    assert _why(post_id="council-12") in ("bad_post_id", "link_only")
+    assert _why(post_id="nosuch-12") == "bad_post_id"
+    assert _why(url="") == "no_url"
+    assert _why(url="https://electric.kw.ac.kr/community/s_notice.php?BoardMode=view&UID=404") == "http_404"
+    school.pages[PAGE_URL.replace("950", "951")] = httpx.Response(200, content=b" ", headers={"Content-Type": "text/html"})
+    assert _why(url=PAGE_URL.replace("950", "951")) == "empty"
+    school.pages[PAGE_URL.replace("950", "952")] = html(PAGE.replace("view_file", "x"))
+    assert _why(url=PAGE_URL.replace("950", "952"), attachment=1) == "no_attachment"
+    assert _why(url=PAGE_URL, attachment=3) == "bad_attachment"
+    env["table"].put_item(Item={"PK": "NOTICEHOST#electric.kw.ac.kr", "SK": f"DAY#{_day()}",
+                                "n": notice_reader.DAILY_CAP, "next_at": 0, "ttl": 2**31 - 1})
+    assert _why(url=PAGE_URL.replace("950", "953")) == "budget"
+    env["public"].put_item(Item={"PK": f"ORIGIN#{deptboards.SERVER_E1}", "SK": "STATE", "cooldown_until": 2**31 - 1})
+    assert _why(url=PAGE_URL.replace("950", "954")) == "resting"  # PAGE_URL itself is in the page cache now
+    notes, token = obs.start_notes()
+    try:
+        with pytest.raises(ToolError):
+            asyncio.run(notice_reader.read_notice(url="https://rule.kw.ac.kr/lmxsrv/law/lawFullContent.do?SEQ=21"))
+    finally:
+        obs._NOTES.reset(token)
+    assert notes == {"why": rule_why, "host": "rule.kw.ac.kr"}
+
+
+def test_reason_codes_for_errors_kw_mcp_raises_without_one():
+    cases = {
+        "학교 사이트가 제때 답하지 않았습니다. 조금 뒤 다시 시도하세요.": "timeout",
+        "학교 사이트에 연결하지 못했습니다(ConnectError).": "connect",
+        "학교 사이트에 오류가 났습니다(HTTP 503). 조금 뒤 다시 시도하세요.": "http_503",
+        "공지 페이지가 너무 커서(4MB 초과) 읽지 않았습니다. 링크를 직접 여세요: https://x": "too_large",
+        "이 공지에는 첨부 파일이 없습니다.": "no_attachment",
+        "학교 사이트가 빈 페이지를 보냈습니다. 조금 뒤 다시 시도하세요.": "empty",
+        "학교 사이트가 허용 목록 밖의 주소(evil.example)로 넘기려 해 따라가지 않았습니다.": "redirect_off_list",
+        "시간이 부족해 학교 사이트에 요청하지 않았습니다. 다시 시도하세요.": "deadline",
+        "이 글은 post_id로 주소를 알 수 없습니다. 공지 결과의 url을 주세요.": "wix_post_id",
+        "안내.hwp: 암호가 걸린 파일입니다.": "unreadable_file",
+        "학칙·규정 글은 읽지 않는 사이트예요. 링크를 그대로 알려 주세요(rule.kw.ac.kr).": "link_only",
+    }
+    for text, code in cases.items():
+        assert notice_reader.reason_code(notices.NoticeError(text)) == code, text
+    assert notice_reader.reason_code(notices.TooLarge("123")) == "too_large"
+    assert notice_reader.reason_code(notices.Refused("x", reason="time")) == "time"
+    assert notice_reader.reason_code(notices.Refused("x")) == "refused"
+
+
+def test_the_off_list_refusal_names_the_connectors_tools():
+    message = notice_reader._message(notices._off_list("www.other.ac.kr"), "off_list")
+    assert "school_notices" not in message and "search_notices" in message
+    assert "www.other.ac.kr" in message and "rule.kw.ac.kr" in message and "그대로 알려 주세요" in message
+    for host in ("rule.kw.ac.kr", "internship.kw.ac.kr"):
+        error = notices._off_list(host)
+        assert "school_notices" not in notice_reader._message(error, notice_reader.reason_code(error))
+
+
+def test_alias_hosts_of_aicon_and_the_main_site_are_read_from_their_own_names():
+    for name in ("ce", "cs", "ic", "cni"):
+        url = f"https://{name}.kw.ac.kr/administration/notice.php?admin_mode=read&no=5"
+        assert notice_reader._canonical(url) == "https://aicon.kw.ac.kr/administration/notice.php?admin_mode=read&no=5"
+    assert notice_reader._canonical("http://kw.ac.kr/ko/life/notice.jsp?BoardMode=view&DUID=1") == \
+        "https://www.kw.ac.kr/ko/life/notice.jsp?BoardMode=view&DUID=1"
+    for name in ("ce", "cs", "ic", "cni"):
+        notices.check_url(notice_reader._canonical(f"https://{name}.kw.ac.kr/administration/notice.php?admin_mode=read&no=5"))

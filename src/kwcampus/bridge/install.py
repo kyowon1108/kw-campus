@@ -184,6 +184,7 @@ KLAS는 사용자 본인의 PC에서 본인 계정으로 읽기만 하며, 제�
 <tr><td>암호화된 답(요청마다 다른 키로 PC가 암호화한 KLAS 조회 결과)</td><td>전달되면 바로, 늦어도 __RESULT_MIN__분 안에 삭제</td></tr>
 <tr><td>풀어낸 답(서버 메모리에만, DB·디스크에 쓰지 않음)</td><td>이어지는 질문에 최대 1분 다시 쓰고, 그 뒤 그 서버가 다음 요청을 받을 때나 서버 인스턴스가 내려갈 때 삭제</td></tr>
 <tr><td>학교 공지: 공개 게시판 글의 제목·분류·부서·게시일·링크와 본문에서 뽑은 마감·대상·신청 방법(본문 자체는 저장하지 않고, 제목과 뽑은 내용의 연락처·학번·사람 이름은 저장 전에 가림)</td><td>마지막으로 바뀐 날부터 __NOTICE_DAYS__일</td></tr>
+<tr><td>학교 공지 보관본(지난 공지 검색용): 위 공지와 지난 목록에서 읽은 글의 제목·분류·부서·게시일·링크(제목의 연락처·학번·사람 이름은 가림)</td><td>저장하거나 마지막으로 고친 날부터 __ARCHIVE_YEARS__년</td></tr>
 <tr><td>학교 공지 알림: 위 제목과 링크를 올린 Discord 메시지, 전달 기록(Discord 메시지·채널 ID, 올린 시각)</td><td>메시지는 Discord 채널에 남고, 삭제 요청을 받으면 지움. 전달 기록은 올린 날부터 __DELIVERY_DAYS__일이고, 공지가 바뀌면(메시지를 고치지 않는 변경이어도) 그날부터 다시 __DELIVERY_DAYS__일(공지 보유 기간보다 __RECORD_GRACE_DAYS__일 더)</td></tr>
 <tr><td>서버 로그: 사건 종류(연결, 승인, 거부, 철회 같은 것)와 오류 코드, 시각. 초대 회수는 회수한 운영자 Discord ID의 해시와 개수</td><td>2주</td></tr>
 <tr><td>요청 기록: 요청마다 메서드, 주소(초대 토큰은 가림), MCP 요청의 종류와 도구 이름, 응답 코드, 걸린 시간. 사용자·기기 ID, 주소의 검색 조건(쿼리), 도구에 넘긴 값은 남기지 않음</td><td>2주</td></tr>
@@ -203,10 +204,15 @@ KLAS는 사용자 본인의 PC에서 본인 계정으로 읽기만 하며, 제�
 <h3>3. 학교 공지 수집과 Discord 알림 채널</h3>
 <p><b>수집하는 곳과 방식</b>: 학교 홈페이지(www.kw.ac.kr)의 공지·취업게시판·FAQ·학식·학사일정, 인공지능융합대학(aicon.kw.ac.kr)과 학과·단과대·학교 부서·사업단 사이트(*.kw.ac.kr)의 공지 게시판 첫 페이지,
 학과 블로그 피드(__FEED_HOSTS__), __SMALL_SITES__의 공지 목록을 읽습니다. 현장실습 사이트는 robots.txt가 허용하는 첫 화면(/index.do)만 읽고, 공지 글과 첨부는 열지 않습니다. 로그인이 필요한 페이지는 읽지 않습니다. 새 공지가 올라오면 그 글의 본문·첨부·포스터 이미지를 한 번 더 읽어 마감·대상·신청 방법을 뽑고, 뽑은 내용과 본문의 해시, 무엇을 읽었는지(이미지·첨부의 개수, 못 읽은 이유, 주소의 해시)만 저장합니다(본문은 저장하지 않음). 글을 열 수 없는 곳(현장실습, 학과 블로그)은 제목만 남깁니다. 총학생회 글은 목록에 본문이 함께 와서, 연락처·이름을 가린 본문을 읽을 때까지만(길어야 __QUEUE_DAYS__일) 임시로 두고 읽으면 지우며, 포스터는 총학생회 사이트의 저장소(__THUMB_HOST__)에서 하루 __THUMB_CAP__번까지 받고, 포스터 주소는 Discord 알림의 미리보기 그림에 쓰려고 공지와 함께 저장합니다. 이 요약은 Anthropic의 Claude API로 만들고, Claude를 쓸 수 없을 때만 OpenAI의 API로 만들며, 보내기 전에 본문과 첨부 글의 연락처·학번·사람 이름을 가립니다(이미지 속 글자는 가릴 수 없음). 명단·합격·수상처럼 사람 이름이 들어갈 수 있는 공지는 본문만 보내고 이미지와 첨부는 보내지 않습니다. 그 글의 이미지와 첨부 파일은 브라우저가 글을 열 때처럼 본문 바로 뒤에 __ASSET_GAP_S__초 간격으로 받으며, 이 요청도 하루 상한에 들어갑니다. 커넥터에서 학생이 공지 하나를 직접 읽어 달라고 하면 그때 그 글을 읽어 답하고 저장하지 않습니다. 커넥터의 요청은 수집기의 요청과 따로 셉니다: 사이트마다 하루 __BRIDGE_CAP__번까지, __SMALL_CAPS__까지이고(수집기도 같은 수를 따로 씁니다. 예를 들어 총동문회 사이트에는 수집기 하루 __ALUMNI_CAP__번, 커넥터 하루 __ALUMNI_CAP__번), 수집이 쉬고 있는 서버에는 보내지 않습니다.
-요청은 AWS 서울 리전에서 평일 09:00~18:40에 20분마다와 21:00에 보냅니다(학식·학사일정은 평일 07:30). 한 번 돌 때 서버마다 한 번 요청합니다.
+요청은 AWS 서울 리전에서 평일 09:00~18:40에 20분마다와 21:00에 보냅니다(학식·학사일정은 평일 07:30). 한 번 돌 때 서버마다 한 번 요청합니다(아래 지난 공지 보관은 따로).
 학교 홈페이지만 예외로, 취업게시판이나 FAQ를 볼 때(한 번에 둘 중 하나)와 평일 07:30에 학식과 학사일정을 함께 받을 때 __GAP_S__초 넘게 기다렸다가 한 번 더 요청합니다.
 같은 서버에는 __GAP_S__초 이상 간격을 두고, 하루 상한(공지 글 읽기 포함, 학교 홈페이지 __WWW_CAP__번, 학과·부서 사이트는 서버마다 __DEPT_CAP__번, 블로그 피드는 호스트마다 __FEED_CAP__번, __SMALL_NAMES__ 사이트는 서버마다 __SMALL_CAP__번)을 넘기지 않습니다. __SMALL_NAMES__ 사이트는 __SMALL_EVERY__시간마다 한 번만 봅니다. 403·429·보안문자 화면을 받으면 그 서버를 쉬고, 세 번 연속이면 운영자가 다시 켤 때까지 요청하지 않습니다.
 요청의 User-Agent에 이 페이지 주소를 적어 둡니다. 사이트 관리자께서 수집을 원하지 않으시면 아래 보호책임자 이메일로 알려 주세요. 그 사이트 수집을 멈추고 회신합니다.</p>
+<p><b>지난 공지 보관(한 번만)</b>: 작년 공지도 검색되도록 학교 홈페이지 공지와 학과·부서·인공지능융합대학 게시판의 지난 목록(2쪽부터 __ARCHIVE_SINCE__ 글까지)을 한 번 읽습니다.
+목록에 보이는 제목·게시일·부서·링크만 저장하고, 글 본문과 첨부는 열지 않습니다. 요일·시간과 관계없이 10분마다 __ARCHIVE_MINUTES__에만 요청하고,
+같은 서버에는 __ARCHIVE_GAP_S__초 이상 간격을 두며, 서버마다 하루 __ARCHIVE_CAP__번을 넘기지 않습니다(위 하루 상한과 따로 셉니다).
+수집이 쉬고 있는 서버에는 보내지 않고, 403·429·보안문자 화면을 받으면 그 서버의 보관 읽기를 __ARCHIVE_PAUSE_DAYS__일 쉽니다. 게시판마다 끝까지 읽으면 다시 읽지 않습니다.
+새로 수집한 공지도 같은 항목으로 보관본을 남기고, 보관본은 __ARCHIVE_YEARS__년 동안 둡니다.</p>
 <p><b>공지 제목 속 이름</b>: 합격자·수상자 명단처럼 공지 제목에 사람 이름이 들어 있을 수 있습니다. 저장하기 전에 규칙으로 이름·연락처·학번을 가리지만 빠지는 경우가 있습니다.
 내 이름이 나온 공지를 지우고 싶으면 보호책임자에게 이메일로 알려 주세요. 저장된 공지, Discord 메시지, 전달 기록을 지우고 다음 수집에서 다시 올리지 않습니다.</p>
 <p><b>알림 역할</b>: #알림-설정의 역할 버튼을 누르면 Discord가 그 계정에 알림 역할을 붙이거나 뗍니다. 누가 어떤 역할을 가졌는지(Discord 사용자 ID)는 Discord의 역할 정보에만 있고,
@@ -255,7 +261,7 @@ PC 에이전트의 답은 그 서비스로 전달됩니다. 전달된 답은 해
 <p>Claude 데스크톱에서 웹·폰 연결을 요청하고 커넥터를 연결하면 위 2·4항의 처리(기기 등록 정보 보관, 답의 암호화 중계와 사용자가 고른 AI 서비스로의 전달)에 동의하는 것으로 봅니다.
 동의하지 않으면 웹·폰 연결 없이 Claude 데스크톱에서만 쓰세요. 커넥터를 지우거나 보호책임자에게 요청해 언제든 철회할 수 있습니다.
 이 방침이 바뀌면 이 페이지에 시행일과 함께 알립니다.</p>
-<p class="muted">바뀐 내용: 2026-12-01 요청 기록, 제보, 응답 없는 PC 기록, 공지·전달 기록 백업(35일)을 적고, 공지 요약은 Claude가 먼저임을 바로잡음. 2026-11-06 처음 시행.</p>
+<p class="muted">바뀐 내용: 2026-12-03 지난 공지 보관(지난 목록 읽기와 보관본 __ARCHIVE_YEARS__년)을 적음. 2026-12-01 요청 기록, 제보, 응답 없는 PC 기록, 공지·전달 기록 백업(35일)을 적고, 공지 요약은 Claude가 먼저임을 바로잡음. 2026-11-06 처음 시행.</p>
 </body></html>"""
 
 
@@ -263,10 +269,11 @@ def privacy_page() -> str:
     """/privacy with each retention period read from the constant that enforces it, so the notice
     can't drift from the code (as "180일" once did while grants ran 120 days)."""
     # the connector's notice reader (kw_mcp), only for its cap; the poster reader (httpx), only for its cap
+    from kwcampus import archive
     from kwcampus.bridge import notice_reader
     from kwcampus.extract import READ_WINDOW, TTL_MARGIN
     from kwcampus.notice_assets import THUMB_DAILY_CAP
-    from kwcampus.store import BODY_QUEUE_TTL
+    from kwcampus.store import ARCHIVE_KEEP, BODY_QUEUE_TTL
 
     periods = {
         "__GRANT_DAYS__": store.GRANT_TTL // 86400,
@@ -301,6 +308,14 @@ def privacy_page() -> str:
         "__THUMB_CAP__": THUMB_DAILY_CAP,
         "__SMALL_NAMES__": "·".join(b.name for b in smallboards.BOARDS),
         "__SMALL_CAP__": max(b.daily_cap for b in smallboards.BOARDS),
+        # the one-off archive of older list pages (archive.py) and the archive copy of every notice (store.py)
+        "__ARCHIVE_SINCE__": f"{archive.SINCE.year}년 {archive.SINCE.month}월",
+        "__ARCHIVE_MINUTES__": (f"1~{archive.QUIET_FROM_MINUTE - 1}분 사이(00:01~00:0{archive.QUIET_FROM_MINUTE - 1}, "
+                                f"00:11~00:1{archive.QUIET_FROM_MINUTE - 1} …)"),
+        "__ARCHIVE_GAP_S__": int(archive.GAP.total_seconds()),
+        "__ARCHIVE_CAP__": archive.DAILY_CAP,
+        "__ARCHIVE_PAUSE_DAYS__": archive.PAUSE.days,
+        "__ARCHIVE_YEARS__": ARCHIVE_KEEP.days // 365,
         "__SMALL_EVERY__": "~".join(dict.fromkeys(str(int(h)) for h in sorted(
             b.every.total_seconds() / 3600 for b in smallboards.BOARDS))),
     }

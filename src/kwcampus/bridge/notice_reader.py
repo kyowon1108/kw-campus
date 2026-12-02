@@ -26,6 +26,7 @@ per instance):
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 from datetime import UTC, datetime
 from urllib.parse import urlsplit, urlunsplit
@@ -85,11 +86,12 @@ class BridgeGate:
     async def before(self, url: str) -> None:
         host = urlsplit(url).hostname or ""
         if not politeness.robots_allows(url):
-            raise notices.Refused(f"{host}의 robots.txt 기록이 없거나 이 주소를 막고 있어 연결 서버에서는 읽지 않습니다.")
+            raise notices.Refused(f"{host}의 robots.txt 기록이 없거나 이 주소를 막고 있어 연결 서버에서는 읽지 않습니다.",
+                                  reason="robots")
         if self._resting(host, self._clock()):
             log("notice_read_resting", host=host)
             raise notices.Refused(f"{host} 서버가 최근 요청을 막거나 오류를 내서 수집기도 쉬는 중이라 지금은 읽지 않습니다. "
-                                  f"공지 링크를 직접 여세요: {url}")
+                                  f"공지 링크를 직접 여세요: {url}", reason="resting")
         gap, cap = gap_s(url), cap_for(host)
         while True:
             now = self._clock()
@@ -115,10 +117,11 @@ class BridgeGate:
                 metrics(NoticeReadCapped=1)
                 raise notices.Refused(f"오늘 이 연결 서버가 {host}에서 읽을 수 있는 횟수({cap}번)를 다 썼습니다. "
                                       "학교 사이트에 부담을 주지 않으려고 하루 요청 수를 제한합니다. 내일 다시 시도하거나 "
-                                      f"공지 링크를 직접 여세요: {url}")
+                                      f"공지 링크를 직접 여세요: {url}", reason="budget")
             wait = max((int(item.get("next_at", 0)) - now_ms) / 1000, 0.05)
             if self.deadline is not None and time.monotonic() + wait > self.deadline - 2:
-                raise notices.Refused(f"{host}에 요청이 몰려 차례를 기다리지 못했습니다. 잠시 뒤 다시 시도하세요.")
+                raise notices.Refused(f"{host}에 요청이 몰려 차례를 기다리지 못했습니다. 잠시 뒤 다시 시도하세요.",
+                                      reason="time")
             await self._sleep(min(wait, gap))
 
 
@@ -137,7 +140,10 @@ def _redacted(data: dict) -> dict:
 
 # Other names of a site we read: the same server and board, so the link students paste works too.
 # dongmoon.kw.ac.kr is the 총동문회 gnuboard over http only; www.kwuaa.com serves it over https.
-HOST_ALIASES = {"dongmoon.kw.ac.kr": "www.kwuaa.com", "kwuaa.com": "www.kwuaa.com"}
+# ce/cs/ic/cni are CNAMEs of the 인공지능융합대학 server (aicon.py); kw.ac.kr is the main site without www.
+HOST_ALIASES = {"dongmoon.kw.ac.kr": "www.kwuaa.com", "kwuaa.com": "www.kwuaa.com",
+                **{f"{name}.kw.ac.kr": notices.AICON for name in ("ce", "cs", "ic", "cni")},
+                "kw.ac.kr": notices.WWW}
 
 
 def _canonical(url: str) -> str:
@@ -175,7 +181,8 @@ async def read_notice(url: str = "", post_id: str = "", attachment: int | None =
                       images: bool = False) -> list[TextContent | ImageContent]:
     """학교 공지 하나를 학교 사이트에서 읽기: 제목·날짜·부서·본문·첨부 파일(번호·이름)·본문 이미지 목록.
     url은 latest_notices·search_notices·get_notice·my_notices 결과의 url(www.kw.ac.kr, 학과·단과대 게시판,
-    건축학과·미디어커뮤니케이션학부·총동문회 사이트만. 총학생회·현장실습 공지는 읽지 못하니 링크를 그대로 주세요),
+    건축학과·미디어커뮤니케이션학부·총동문회 사이트만. 총학생회·현장실습 공지와 학칙(rule.kw.ac.kr) 링크는 읽지 못하니
+    링크를 그대로 주세요),
     url이 없으면 그 결과의 post_id. attachment=번호면 그 첨부 파일 내용을
     텍스트로 읽고(길면 part=2, 3…, total_parts 참고; 이미지 파일은 그림으로), images=true면 본문 이미지(포스터·표 그림)를
     4장까지 함께 보여 줍니다. 본문이 '첨부 참조'뿐이거나 포스터만 있으면 attachment나 images=true로 다시 읽으세요.
@@ -187,14 +194,92 @@ async def read_notice(url: str = "", post_id: str = "", attachment: int | None =
                                            transport=_transport)
     except notices.NoticeError as e:
         metrics(NoticeReadRefused=1)
-        note(why=getattr(e, "reason", type(e).__name__), host=_host(url, post_id))
-        raise ToolError(str(e)) from None
+        why = reason_code(e)
+        note(why=why, host=_host(url, post_id))
+        raise ToolError(_message(e, why)) from None
     answer.data = _redacted(answer.data)
     blocks = answer.content()
     while _size(blocks) > MAX_RESPONSE_BYTES and len(blocks) > 1:  # LIMITS keep it under; this only guards
         del blocks[-2:]
     metrics(NoticeRead=1)
     return blocks
+
+
+# kw_mcp.notices raises NoticeError with a Korean sentence and no code (only Refused carries one): a refusal's
+# code for the log, from the sentence's fixed words. Codes only: the sentence itself names hosts and file names.
+_REASONS = (
+    ("url(또는 post_id)을 주세요", "no_url"),
+    ("주소 형식이 잘못", "bad_url"),
+    ("주소만 읽습니다", "off_list"),
+    ("읽지 않는 사이트예요", "link_only"),  # kw_mcp after 1.2.4: 학칙·총학생회·현장실습, the link is the answer
+    ("읽지 말라고 해서", "robots_path"),
+    ("글만 읽어요", "off_board"),
+    ("글 속 이미지만 읽어요", "gnu_path"),
+    ("post_id로 주소를 알 수 없습니다", "wix_post_id"),
+    ("알 수 없는 post_id", "bad_post_id"),
+    ("시간이 부족해", "deadline"),  # the call's own time; the gate's queue wait is "time"
+    ("제때 답하지 않았습니다", "timeout"),
+    ("연결하지 못했습니다", "connect"),
+    ("너무 여러 번 넘겨져", "redirects"),
+    ("빈 주소로 넘기려", "redirect_empty"),
+    ("허용 목록 밖의 주소", "redirect_off_list"),
+    ("너무 커서", "too_large"),
+    ("너무 큽니다", "too_large"),
+    ("페이지가 아니라 파일", "not_page"),
+    ("빈 페이지", "empty"),
+    ("브라우저로만 받을 수", "site_files"),
+    ("첨부 파일이 없습니다", "no_attachment"),
+    ("attachment는 1~", "bad_attachment"),
+    ("파일 대신 웹 페이지", "html_not_file"),
+    ("너무 오래 걸려", "extract_timeout"),
+)
+_HTTP_STATUS = re.compile(r"\(HTTP (\d{3})\)")
+
+
+def reason_code(e: Exception) -> str:
+    """A short code for why a read failed: the gate's own reason (robots, resting, budget, time…), else one read
+    off kw_mcp's sentence (off_list, bad_post_id, http_404, timeout, empty, too_large, no_attachment…)."""
+    if isinstance(e, notices.Refused) and e.reason != "refused":
+        return e.reason
+    if isinstance(e, notices.TooLarge):
+        return "too_large"
+    text = str(e)
+    if m := _HTTP_STATUS.search(text):
+        return f"http_{m.group(1)}"
+    if isinstance(e, notices.Refused):
+        return "refused"
+    for words, code in _REASONS:
+        if words in text:
+            return code
+    return "unreadable_file" if ": " in text else "other"  # "<file name>: <why the file couldn't be read>"
+
+
+# What the connector reads, said with its own tool names (kw_mcp's sentence names the PC's).
+OFF_LIST_MESSAGE = ("연결 서버는 광운대 공지 사이트(www.kw.ac.kr, 학과·단과대 게시판, 건축학과·미디어커뮤니케이션학부·총동문회 "
+                    "사이트)만 읽어요({host}). 학칙(rule.kw.ac.kr)·총학생회·현장실습 링크는 읽지 말고 그대로 알려 주세요. "
+                    "공지는 search_notices·latest_notices 결과의 url을 주세요.")
+
+
+def _message(e: Exception, why: str) -> str:
+    """The refusal for the model: kw_mcp's sentence, with the off-list one and any PC tool name put in the
+    connector's words."""
+    if why == "off_list":
+        host = str(e).rsplit("(", 1)[-1].split(")", 1)[0] if "(" in str(e) else "주소 없음"
+        return OFF_LIST_MESSAGE.format(host=host[:80])
+    return public_tool_names(str(e))
+
+
+# Tools the PC agent has and the connector names differently (or not at all).
+PC_TOOL_NAMES = {"read_school_notice": "read_notice", "school_notices": "search_notices",
+                 "get_graduation_progress": "my_graduation", "simulate_graduation": "my_graduation_outlook",
+                 "academic_deadlines": "my_academic_deadlines", "get_academic_status": "my_academic_status",
+                 "get_scholarships": "my_scholarships"}
+_PC_TOOL = re.compile(r"(?<![A-Za-z0-9_])(" + "|".join(PC_TOOL_NAMES) + r")(?![A-Za-z0-9_])")
+
+
+def public_tool_names(text: str) -> str:
+    """The text with the PC agent's tool names swapped for the connector's."""
+    return _PC_TOOL.sub(lambda m: PC_TOOL_NAMES[m.group(1)], text)
 
 
 def _host(url: str | None, post_id: str | None) -> str:

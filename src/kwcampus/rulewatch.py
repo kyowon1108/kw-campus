@@ -1,8 +1,9 @@
 """Lambda: has a school page the rules or the knowledge base were built from changed? Mondays 09:00 KST.
 
-The pages (WATCHES) are the ones kw-mcp's docs/rules-sources.md and docs/knowledge-sources.md list as
-sources: five regulations on rule.kw.ac.kr and the 학사안내·장학 pages on www.kw.ac.kr. Nothing else is
-fetched.
+The pages (WATCHES) are the sources kw-mcp's knowledge base cites most: the regulations on rule.kw.ac.kr
+(학칙, 시행세칙, 장학·수업·수강신청·계절수업·교환학생·전과·다전공·조기졸업 규정; a 별표 file such as the
+장학 규정's FILE_SEQ=3076 changes with its regulation's revision) and the 학사안내·장학·증명서 pages on
+www.kw.ac.kr. Nothing else is fetched.
 
 - A regulation (rule.kw.ac.kr lawFullView.do?SEQ=<n>) lists every revision in its 연혁 select
   (SEQ_HISTORY, with the revision date). A newest SEQ_HISTORY other than the stored one is a change.
@@ -20,7 +21,9 @@ gate (politeness.acquire: one request a minute, cool-downs, the daily cap), the 
 (/kw/collector/enabled). rule.kw.ac.kr is its own server. www.kw.ac.kr shares the notice collector's gate
 and daily cap, and this run takes only what the cap has to spare after today's list runs (extract.spare),
 so a list run never loses its turn; the regulations go first, so the 09:00 list run is done before the
-first www request. Pages left without a turn are checked first next week (oldest check first).
+first www request. There are more watches than either server's share of a Monday (RULE_DAILY_CAP regulations,
+the www spare), so they rotate: each run takes the longest-unchecked first, and pages left without a turn
+go first next week.
 """
 
 from __future__ import annotations
@@ -44,7 +47,7 @@ from kwcampus.kwnotice.source import NOTICE_HOST
 from kwcampus.obs import log, metrics
 
 RULE_HOST = "rule.kw.ac.kr"  # its own server (128.134.45.40), so its own gate
-RULE_DAILY_CAP = 8  # five regulations a week
+RULE_DAILY_CAP = 8  # regulations a Monday: the rest wait for next week (oldest check first)
 PAGE_SELECTOR = ".major-contents-box"
 _WWW = extract.Page(NOTICE_HOST, WWW_DAILY_CAP, NOTICE_HOST, PAGE_SELECTOR)
 _RULE = "https://rule.kw.ac.kr/lmxsrv/law/lawFullView.do?SEQ={}"
@@ -68,12 +71,22 @@ WATCHES: tuple[Watch, ...] = (
     Watch("damajor-isu", "다전공 이수에 관한 내규", _RULE.format(95), "rule"),
     Watch("damajor-unyeong", "다전공 운영에 관한 내규", _RULE.format(96), "rule"),
     Watch("early-grad", "조기졸업에 관한 규정", _RULE.format(216), "rule"),
+    Watch("scholarship", "장학 규정", _RULE.format(114), "rule"),
+    Watch("class-rule", "수업 운영에 관한 규정", _RULE.format(90), "rule"),
+    Watch("exchange", "국제기관 교환학생에 대한 내규", _RULE.format(79), "rule"),
+    Watch("registration", "수강신청에 관한 규정", _RULE.format(221), "rule"),
+    Watch("seasonal", "계절수업 운영에 관한 규정", _RULE.format(188), "rule"),
+    Watch("transfer", "전과에 관한 규정", _RULE.format(89), "rule"),
     Watch("info01", "교과안내 페이지", _LIFE.format("bachelor_info01"), "page"),
     Watch("info03", "수업안내 페이지", _LIFE.format("bachelor_info03"), "page"),
     Watch("info07", "수료·졸업요건 안내 페이지", _LIFE.format("bachelor_info07"), "page"),
     Watch("info08", "학적변동(휴학·복학) 안내 페이지", _LIFE.format("bachelor_info08"), "page"),
     Watch("info11", "다전공 이수제도 안내 페이지", _LIFE.format("bachelor_info11"), "page"),
     Watch("info12", "입학연도별 졸업학점 안내 페이지", _LIFE.format("bachelor_info12"), "page"),
+    Watch("info13", "수강신청·강의시간표 안내 페이지", _LIFE.format("bachelor_info13"), "page"),
+    Watch("info05", "성적평가 안내 페이지", _LIFE.format("bachelor_info05"), "page"),
+    Watch("info04", "전공배정 신청 안내 페이지", _LIFE.format("bachelor_info04"), "page"),
+    Watch("cert01", "제증명 안내 페이지", _LIFE.format("certificate01"), "page"),
     Watch("summary", "장학안내 페이지", _LIFE.format("summary"), "page"),
     Watch("scholar01", "교내장학금 페이지", _LIFE.format("scholarship01"), "page"),
     Watch("scholar02", "교외장학금 페이지", _LIFE.format("scholarship02"), "page"),

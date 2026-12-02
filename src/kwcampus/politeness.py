@@ -282,7 +282,7 @@ _NO_FILE = "no robots.txt (404)"
 # robots_age_check raises NeedsHuman every weekday morning until then.
 ROBOTS: dict[str, RobotsCheck] = {
     "www.kw.ac.kr": RobotsCheck("2026-11-06", "no robots.txt (200 with the site's HTML error page, no rules)"),
-    # rulewatch.py only: five regulation pages a week (its own server)
+    # rulewatch.py only: up to RULE_DAILY_CAP (8) regulation pages a Monday (its own server)
     "rule.kw.ac.kr": RobotsCheck("2026-11-07", "no robots.txt (200 with the 규정관리시스템 HTML page, no rules)"),
     "aicon.kw.ac.kr": RobotsCheck("2026-11-06", _NO_FILE),
     # E1

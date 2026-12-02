@@ -37,8 +37,9 @@ DELIVERY_TTL = timedelta(days=150)
 # number (boards renumber, a row can fail to parse once); older ones are stored quietly.
 NEW_POST_WINDOW = timedelta(days=14)
 # www.kw.ac.kr's requests a KST day, shared by the main board, the 취업게시판/FAQ and the campus
-# Lambda. A weekday uses at most 41: main board 31 (30 daytime runs + 21:00), job board 6, FAQ 1,
-# campus 1-2 (3 on the first December weekday before the calendar runs drift apart).
+# Lambda. A weekday uses at most 40: main board 31 (30 daytime runs + 21:00), job board 6, FAQ 1,
+# campus 1-2 (3 on the first December weekday before the calendar runs drift apart, 41). rulewatch takes
+# only what is left (extract.spare).
 WWW_DAILY_CAP = 44
 # Notice page reads (the page, its images and files: extract, notice_assets, sweep) get their own requests a KST
 # day on top of the list cap, counted apart (politeness pool "body"): a list run never loses its turn to a page

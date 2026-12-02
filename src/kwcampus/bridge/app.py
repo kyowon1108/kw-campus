@@ -134,11 +134,12 @@ INSTRUCTIONS = """\
 - "이번 주 할 일"은 this_week, "오늘 뭐 있어"는 today_briefing, "새 공지"는 my_notices를 먼저 쓰세요.
 - 수강정정·포기, 장학 신청, 성적 조회, 수업평가 같은 학사 기한은 my_academic_deadlines를 쓰세요.
 - 휴·복학 신청 기간·처리 상태와 내가 신청한 다전공은 my_academic_status가 KLAS에서 바로 읽으니 school_guide보다 먼저 쓰세요.
-- 수강신청·휴학·졸업요건·다전공·장학·기숙사·학교 메일·와이파이·상담·현장실습·동아리 같은 학사·생활 질문은 school_guide로 먼저 찾으세요(PC 불필요).
+- 수강신청·휴학·졸업요건·다전공·장학 규정·자격·기숙사·학교 메일·와이파이·상담·현장실습·동아리 같은 학사·생활 질문은 school_guide로 먼저 찾으세요(PC 불필요).
   학과·학번별 교과목은 department_curriculum입니다. 답할 때 sources(규정·조항·URL)와 confidence를 밝히고,
   disagreement나 not_in_documents가 있으면 그대로 알리세요. 날짜와 이번 학기 변경은 공지로 확인하세요.
 - school_guide의 recent_notices가 있으면 그 공지의 마감·대상·링크를 먼저 말하고, 규정 안내는 그다음에 붙이세요.
-- 광운대 공지·학칙·장학 질문은 latest_notices·search_notices로 먼저 찾고 read_notice로 본문·첨부·이미지를 읽으세요.
+- 광운대 공지, 이번 학기 장학 신청 날짜, 외부 장학재단 장학은 latest_notices·search_notices로 먼저 찾고 read_notice로 본문·첨부·이미지를 읽으세요.
+  학칙 링크(rule.kw.ac.kr)는 read_notice로 읽지 못하니 링크만 알려 주세요.
   일반 웹 검색은 다른 학교 페이지가 섞이니 이 도구들에서 찾지 못했을 때만 쓰세요.
 - 도구 결과에 없는 광운대 규정·날짜·절차를 일반론이나 다른 학교 관행, 지난 학기 패턴으로 채우지 마세요.
   "광운대 자료에서 확인하지 못함"이라고 말하고 담당 부서(school_guide의 contact_office, 학사는 교육지원팀)를 알려 주세요.
@@ -728,8 +729,8 @@ async def my_notices(days: int = 7) -> dict[str, Any]:
     out: dict[str, Any] = {
         "days": days,
         "course_posts": [p for p in shapes.course_posts(snap) if (p["posted"] or "") >= since_dt] if snap else [],
-        "school_academic": pub.read("학사 공지", [], lambda: public_http.search_notices("", "학사", since, 20)),
-        "school_scholarship": pub.read("장학 공지", [], lambda: public_http.search_notices("", "장학", since, 20)),
+        "school_academic": pub.read("학사 공지", [], lambda: public_http.find_notices("", "학사", since, 20)),
+        "school_scholarship": pub.read("장학 공지", [], lambda: public_http.find_notices("", "장학", since, 20)),
     }
     if department:
         # kw-mcp asks for every department board and filters on the PC. Here the department is already
@@ -894,9 +895,10 @@ async def my_course_evaluation() -> dict[str, Any]:
 
 @mcp.tool(annotations=READ_ONLY)
 async def my_academic_deadlines(days: int = 30) -> dict[str, Any]:
-    """학사 기한 모음: KLAS가 알려 주는 장학 신청·취득학점포기·성적 조회·수업평가 기간과, 앞으로 days일(최대 180)
-    학사일정 중 수강신청·정정·포기, 등록, 휴·복학, 성적·이의신청, 계절학기, 졸업 관련 일정.
-    public_data가 unavailable이면 학사일정을 확인하지 못한 것입니다."""
+    """학사 기한 모음: KLAS가 알려 주는 장학 신청·취득학점포기·성적 조회·수업평가·수강포기(course_drop: open이 null이면
+    KLAS에서 확인) 기간(klas, PC 필요)과, 앞으로 days일(최대 180) 학사일정 중 수강신청·정정·포기, 등록, 휴·복학,
+    성적·이의신청, 강의(중간) 평가, 계절학기, 다전공·주전공 선택, 졸업 관련 일정(calendar, PC 불필요).
+    PC가 꺼져 있으면 klas에 error가 오고 calendar만 옵니다. public_data가 unavailable이면 학사일정을 확인하지 못한 것입니다."""
     days = max(1, min(int(days), 180))
     today = _now().date()
     end = today + timedelta(days=days)
@@ -942,15 +944,40 @@ async def school_guide(question: str, category: str | None = None) -> dict[str, 
     """광운대 학사·생활 안내(학칙·시행세칙·내규·학사안내 페이지·Daple에서 정리, PC 불필요): 학생 말투 질문(예: "복전 몇 학점?",
     "드랍 언제까지?", "군휴학 어떻게 해?", "국장 신청 언제야?")에 맞는 안내를 3개까지 줍니다. 각 답에는 answer, 조건·예외,
     how_to, 담당 부서(contact_office), sources(규정 이름·조항·시행일·URL), confidence, disagreement(자료끼리 다른 곳)가
-    있고, not_in_documents는 그 분야에서 문서에 없는 내용입니다. category로 좁힐 수 있습니다(수강신청, 재수강·성적,
+    있고, not_in_documents는 그 분야에서 문서에 없는 내용 중 질문과 관련된 것(5개까지)입니다. match가 "weak"이면
+    질문과 맞는지 먼저 확인하세요(next에 다음에 쓸 도구가 있어요). answers가 비면 광운대 자료에서 찾지 못한 것이고,
+    stale인 답의 날짜는 이미 지났습니다. category로 좁힐 수 있습니다(수강신청, 재수강·성적,
     계절학기, 수업·출석, 학적변동, 졸업, 다전공, 전과·전공배정, 학점교류·교환학생, 장학, 등록·등록금, 증명서·학생증,
     기숙사, 셔틀·교통, 도서관, 학식·편의시설, 병무·예비군, IT·계정, 상담·학생지원, 진로·취업, 동아리·학생자치, 기타).
     내 학점·이수 현황이 필요하면 my_graduation이나
     my_graduation_outlook을, 이번 학기 날짜·변경은 search_notices를 함께 쓰세요. 그 분야의 최근 공지가 있으면
     recent_notices(제목·게시일·url·마감·대상·신청 방법)를 함께 줍니다. "unavailable"이면 공지를 확인하지 못한 것이에요."""
-    answer = _with_recent_notices(knowledge.guide(question, category))
+    answer = _with_recent_notices(_bridge_guide(knowledge.guide(question, category)))
     note(n=len(answer.get("answers") or answer.get("results") or []) if isinstance(answer, dict) else 0)
     return answer
+
+
+# On a weak or empty match: where to look next, with the connector's own tools.
+GUIDE_NEXT = "공지(장학재단·신청 안내 등)는 search_notices로, 날짜는 academic_calendar(query=…)로 찾아 보세요."
+
+
+def _bridge_guide(answer: Any) -> Any:
+    """kw_mcp's guide answer in the connector's words: its notes name the PC's tools (school_notices…), and a
+    weak or empty match gets a next step."""
+    answer = _public_names(answer)
+    if isinstance(answer, dict) and (answer.get("match") == "weak" or not answer.get("answers")):
+        answer["next"] = GUIDE_NEXT
+    return answer
+
+
+def _public_names(value: Any) -> Any:
+    if isinstance(value, str):
+        return notice_reader.public_tool_names(value)
+    if isinstance(value, dict):
+        return {k: _public_names(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_public_names(v) for v in value]
+    return value
 
 
 def _with_recent_notices(answer: dict[str, Any]) -> dict[str, Any]:
@@ -965,7 +992,7 @@ def _with_recent_notices(answer: dict[str, Any]) -> dict[str, Any]:
 
     def rows(open_only: bool = False, since: str | None = None) -> list[dict[str, Any]]:
         return [r for q in queries
-                for r in public_http.search_notices(q.get("q", ""), q.get("category"), since, 5, open_only=open_only)]
+                for r in public_http.find_notices(q.get("q", ""), q.get("category"), since, 5, open_only=open_only)]
 
     try:
         picked = knowledge.pick_notices(rows(open_only=True), today, open_only=True)

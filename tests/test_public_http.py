@@ -65,8 +65,9 @@ def test_mcp_tools_list_and_search(client):
     assert names == {"list_notice_categories", "latest_notices", "search_notices", "get_notice",
                      "cafeteria_menu", "academic_calendar"}
     result = rpc(client, "tools/call", {"name": "search_notices", "arguments": {"query": "장학금", "category": "장학"}})
-    rows = result["structuredContent"]["result"]
+    rows = result["structuredContent"]["notices"]
     assert [r["title"] for r in rows] == ["국가장학금 2차 신청 안내"]
+    assert "relaxed" not in result["structuredContent"]  # an exact hit says nothing more
     assert set(rows[0]) == {"post_id", "title", "category", "category_id", "department",
                             "posted_date", "updated_date", "pinned", "url"}  # no seed/hash/ttl
 
@@ -167,3 +168,76 @@ def test_unknown_category_is_an_error_with_the_valid_labels(client):
     assert [n["post_id"] for n in client.get(f"/c/{TOKEN}/api/notices?category=장학금").json()["notices"]] == ["101"]
     result = rpc(client, "tools/call", {"name": "latest_notices", "arguments": {"category": "급식"}})
     assert result["isError"] is True and "unknown_category" in result["content"][0]["text"]
+
+
+def call(client, name, **arguments):
+    return rpc(client, "tools/call", {"name": name, "arguments": arguments})
+
+
+def test_a_relaxed_search_says_how_it_read_the_words(client):
+    out = call(client, "search_notices", query="계절 신청 언제까지")["structuredContent"]
+    assert [n["post_id"] for n in out["notices"]] == ["100"]
+    assert out["relaxed"] is True and out["query_used"] == ["계절(계절학기/계절수업)"]
+    assert out["dropped"] == ["신청", "언제까지"] and "query_used" in out["note"]
+    assert "tried" not in out and "next" not in out
+
+
+def test_a_true_zero_says_what_was_tried_and_where_to_go(client):
+    out = call(client, "search_notices", query="드랍 언제까지")["structuredContent"]
+    assert out["notices"] == [] and out["tried"] == ["드랍(수강포기/수강철회)"] and out["dropped"] == ["언제까지"]
+    assert 'academic_calendar(query="수강포기")' in out["next"] and "다시 찾지 말고" in out["next"]
+    assert "school_guide" not in out["next"]  # the public server has no school_guide
+    dated = call(client, "search_notices", query="국장", category="장학", year=2019)["structuredContent"]
+    assert dated["notices"] == [] and "year" in dated["next"] and "category를 빼면" in dated["next"]
+    last_year = call(client, "search_notices", query="운해 장학 작년")["structuredContent"]
+    assert last_year["year_hint"].startswith("작년 공지만 보려면 year=")
+
+
+def test_year_and_until_on_the_tool_and_the_api(client):
+    assert [n["post_id"] for n in call(client, "search_notices", query="안내", until="2026-11-03")[
+        "structuredContent"]["notices"]] == ["101", "102"]
+    assert call(client, "search_notices", query="안내", year=2025)["structuredContent"]["notices"] == []
+    assert call(client, "search_notices", query="안내", year=25)["isError"]
+    api = client.get(f"/c/{TOKEN}/api/notices?q=안내&until=2026-11-03").json()
+    assert [n["post_id"] for n in api["notices"]] == ["101", "102"]
+    assert [n["post_id"] for n in client.get(f"/c/{TOKEN}/api/notices?year=2026").json()["notices"]] == [
+        "100", "101", "102"]
+    for bad in ("26", "0000", "0999", "２０２５"):
+        r = client.get(f"/c/{TOKEN}/api/notices?year={bad}")
+        assert r.status_code == 400 and r.json() == {"error": "bad_year", "expected": "YYYY"}
+    assert client.get(f"/c/{TOKEN}/api/notices?until=어제").json()["error"] == "bad_date"
+
+
+def test_the_api_carries_the_search_hints(client):
+    exact = client.get(f"/c/{TOKEN}/api/notices?q=국장 언제").json()  # the released PC agent: exact only
+    assert exact["notices"] == [] and "relaxed" not in exact and exact["tried"] == ["국장 언제"]
+    relaxed = client.get(f"/c/{TOKEN}/api/notices?q=국장 언제&relax=1").json()
+    assert [n["post_id"] for n in relaxed["notices"]] == ["101"] and relaxed["relaxed"] is True
+    assert relaxed["notices"][0]["match"] == "relaxed"
+    assert relaxed["query_used"] == ["국장(국가장학/국가장학금)"] and relaxed["max_limit"] == 50
+    zero = client.get(f"/c/{TOKEN}/api/notices?q=졸작&relax=true").json()
+    assert zero["notices"] == [] and zero["tried"] == ["졸작(졸업작품)"] and "school_guide" in zero["next"]
+    plain = client.get(f"/c/{TOKEN}/api/notices?category=학사").json()
+    assert set(plain) == {"notices", "max_limit", "source", "unofficial"}  # a list without q: as before
+
+
+def test_a_department_without_a_board_is_not_collected(client):
+    r = client.get(f"/c/{TOKEN}/api/notices?category=수학과&q=장학")
+    assert r.status_code == 400 and r.json()["reason"] == "not_collected" and r.json()["error"] == "unknown_category"
+    result = call(client, "search_notices", query="장학", category="환경공학과")
+    assert result["isError"] and "수집하지 않아요" in result["content"][0]["text"]
+    assert "학사" not in result["content"][0]["text"]  # not the long list of labels
+
+
+def test_internal_calls_get_rows_and_leave_the_log_line_alone(client):
+    from kwcampus import obs
+
+    notes, reset = obs.start_notes()
+    try:
+        rows = public_http.search_notices("", "학사", None, 20)
+        assert isinstance(rows, list) and [r["post_id"] for r in rows] == ["100"]
+        assert public_http.find_notices("국장 언제") == public_http.search_notices("국장 언제") == []  # exact only
+        assert public_http.find_notices("국가장학금")[0]["post_id"] == "101"
+        assert notes == {}  # only the tool itself counts what it found (n=, words=)
+    finally:
+        obs._NOTES.reset(reset)
