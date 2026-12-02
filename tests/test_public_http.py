@@ -65,7 +65,7 @@ def test_mcp_tools_list_and_search(client):
     assert names == {"list_notice_categories", "latest_notices", "search_notices", "get_notice",
                      "cafeteria_menu", "academic_calendar"}
     result = rpc(client, "tools/call", {"name": "search_notices", "arguments": {"query": "장학금", "category": "장학"}})
-    rows = result["structuredContent"]["notices"]
+    rows = result["structuredContent"]["result"]
     assert [r["title"] for r in rows] == ["국가장학금 2차 신청 안내"]
     assert "relaxed" not in result["structuredContent"]  # an exact hit says nothing more
     assert set(rows[0]) == {"post_id", "title", "category", "category_id", "department",
@@ -176,7 +176,7 @@ def call(client, name, **arguments):
 
 def test_a_relaxed_search_says_how_it_read_the_words(client):
     out = call(client, "search_notices", query="계절 신청 언제까지")["structuredContent"]
-    assert [n["post_id"] for n in out["notices"]] == ["100"]
+    assert [n["post_id"] for n in out["result"]] == ["100"]
     assert out["relaxed"] is True and out["query_used"] == ["계절(계절학기/계절수업)"]
     assert out["dropped"] == ["신청", "언제까지"] and "query_used" in out["note"]
     assert "tried" not in out and "next" not in out
@@ -184,19 +184,19 @@ def test_a_relaxed_search_says_how_it_read_the_words(client):
 
 def test_a_true_zero_says_what_was_tried_and_where_to_go(client):
     out = call(client, "search_notices", query="드랍 언제까지")["structuredContent"]
-    assert out["notices"] == [] and out["tried"] == ["드랍(수강포기/수강철회)"] and out["dropped"] == ["언제까지"]
+    assert out["result"] == [] and out["tried"] == ["드랍(수강포기/수강철회)"] and out["dropped"] == ["언제까지"]
     assert 'academic_calendar(query="수강포기")' in out["next"] and "다시 찾지 말고" in out["next"]
     assert "school_guide" not in out["next"]  # the public server has no school_guide
     dated = call(client, "search_notices", query="국장", category="장학", year=2019)["structuredContent"]
-    assert dated["notices"] == [] and "year" in dated["next"] and "category를 빼면" in dated["next"]
+    assert dated["result"] == [] and "year" in dated["next"] and "category를 빼면" in dated["next"]
     last_year = call(client, "search_notices", query="운해 장학 작년")["structuredContent"]
     assert last_year["year_hint"].startswith("작년 공지만 보려면 year=")
 
 
 def test_year_and_until_on_the_tool_and_the_api(client):
     assert [n["post_id"] for n in call(client, "search_notices", query="안내", until="2026-11-03")[
-        "structuredContent"]["notices"]] == ["101", "102"]
-    assert call(client, "search_notices", query="안내", year=2025)["structuredContent"]["notices"] == []
+        "structuredContent"]["result"]] == ["101", "102"]
+    assert call(client, "search_notices", query="안내", year=2025)["structuredContent"]["result"] == []
     assert call(client, "search_notices", query="안내", year=25)["isError"]
     api = client.get(f"/c/{TOKEN}/api/notices?q=안내&until=2026-11-03").json()
     assert [n["post_id"] for n in api["notices"]] == ["101", "102"]

@@ -151,7 +151,7 @@ def search_notices(query: str, category: str | None = None, since: str | None = 
     """공지 제목·부서와 본문에서 읽어 둔 대상·자격·신청 방법·금액·마감·요약(extracted)에서 찾아요. 단어가 모두 들어간
     공지를 먼저 주고, 적으면 줄임말·붙여 쓴 말·비슷한 말(드랍 → 수강포기, 국장 → 국가장학, 휴학신청 → 휴학)로도 찾아
     relaxed와 query_used로 알려 줘요. '언제', '기간', '작년' 같은 말은 빼고 찾아요. 같은 질문을 다른 말로 다시 찾지
-    마세요. notices가 비면 tried와 next를 보고 다른 도구로 넘어가세요.
+    마세요. result가 비면 tried와 next를 보고 다른 도구로 넘어가세요.
     since·until(YYYY-MM-DD)은 게시일 범위, year(예: 2025)는 그해 게시글이에요. 2022년 3월 이후 지난 공지도
     찾으니 작년 일은 year=작년 연도나 until로 물어보세요. archived: true인 결과는 제목·게시일·링크만 있으니 게시일을
     밝히고 올해 일정은 새 공지로 확인하라고 알려 주세요.
@@ -169,7 +169,9 @@ def search_notices(query: str, category: str | None = None, since: str | None = 
          **({"relaxed": 1} if info["relaxed"] else {}))
     hints = search_hints(info, query, category=category, dated=bool(since or until), year=year,
                          guide=ctx.mcp_server is not mcp)  # school_guide is on the bridge, not here
-    return {"notices": rows, **hints}
+    # "result": claude.ai keeps the output schema it saw at connect time, which for the old list return
+    # requires "result"; the hints are extra keys that schema allows
+    return {"result": rows, **hints}
 
 
 @mcp.tool(annotations=READ_ONLY)

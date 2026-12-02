@@ -28,7 +28,7 @@ def test_bridge_search_answers_with_rows_and_hints(env):
                                  "url": "https://www.kw.ac.kr/1"})
     public_data.clear_cache()
     found = tool(c, token, "search_notices", query="드랍 언제까지")["structuredContent"]
-    assert [r["post_id"] for r in found["notices"]] == ["1"] and found["relaxed"] is True
+    assert [r["post_id"] for r in found["result"]] == ["1"] and found["relaxed"] is True
     zero = tool(c, token, "search_notices", query="졸작 기간")["structuredContent"]
-    assert zero["notices"] == [] and zero["tried"] == ["졸작(졸업작품)"]
+    assert zero["result"] == [] and zero["tried"] == ["졸작(졸업작품)"]
     assert "school_guide" in zero["next"] and 'academic_calendar(query="졸업작품")' in zero["next"]
