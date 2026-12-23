@@ -91,6 +91,26 @@ def test_the_sweep_runs_every_night_after_the_last_list_run_on_the_collector(tmp
                                                          "ReservedConcurrentExecutions": 1})
 
 
+def test_the_archive_runs_only_in_hours_when_no_other_collector_run_starts(tmp_path):
+    """The collector runs one at a time: an archive run a minute next to a list run over a minute meant throttles
+    (and an alarm) five times a weekday, 2026-12-03 to 12-23. No alarm on the collector's throttles either."""
+    from kwcampus import archive
+
+    t = template(tmp_path)
+    runs = {s["Properties"]["Name"]: s["Properties"] for s in t.find_resources("AWS::Scheduler::Schedule").values()
+            if s["Properties"]["Name"].startswith("kw-collector-")}
+
+    def hours(expression: str) -> set[int]:
+        first, _, last = expression.removeprefix("cron(").split()[1].partition("-")
+        return set(range(int(first), int(last or first) + 1))
+
+    night = hours(runs.pop("kw-collector-archive")["ScheduleExpression"])
+    assert night == set(range(archive.RUN_HOURS[0], archive.RUN_HOURS[1] + 1))
+    assert len(runs) == 4 and not any(night & hours(r["ScheduleExpression"]) for r in runs.values())
+    names = {a["Properties"]["AlarmName"] for a in t.find_resources("AWS::CloudWatch::Alarm").values()}
+    assert "kw-collector-throttles" not in names and "kw-collector-heartbeat" in names
+
+
 def test_collector_cannot_read_discord_secrets(tmp_path):
     t = template(tmp_path)
     policies = t.find_resources("AWS::IAM::Policy")
@@ -333,7 +353,7 @@ def test_failures_and_security_events_raise_alarms(tmp_path):
     t = template(tmp_path)
     names = {a["Properties"]["AlarmName"] for a in t.find_resources("AWS::CloudWatch::Alarm").values()}
     assert {"kw-bridge-5xx", "kw-public-api-5xx", "kw-discord-api-5xx", "kw-stream-dlq",
-            "kw-bridge-throttles", "kw-collector-throttles", "kw-bridge-refresh-reuse",
+            "kw-bridge-throttles", "kw-bridge-refresh-reuse",
             "kw-bridge-device-signature-refused", "kw-bridge-approve-cross-site"} <= names
     filters = [f["Properties"]["FilterPattern"] for f in t.find_resources("AWS::Logs::MetricFilter").values()]
     assert any("refresh_reuse_revoked" in f for f in filters) and any("cross_site" in f for f in filters)
@@ -380,12 +400,12 @@ def test_connect_claim_has_its_own_limit(tmp_path):
     assert stage["RouteSettings"]["POST /connect/claim"] == {"ThrottlingRateLimit": 2, "ThrottlingBurstLimit": 5}
 
 
-def test_collector_extracts_with_claude_and_has_room_for_images_and_files(tmp_path):
+def test_collector_extracts_with_openai_and_has_room_for_images_and_files(tmp_path):
     t = template(tmp_path)
     (fn,) = [f["Properties"] for f in t.find_resources("AWS::Lambda::Function").values()
              if f["Properties"]["FunctionName"] == "kw-collector"]
     variables = fn["Environment"]["Variables"]
-    assert variables["KW_EXTRACT_PROVIDER"] == "anthropic" and "KW_EXTRACT_MODEL" not in variables  # claude-opus-5-5
+    assert variables["KW_EXTRACT_PROVIDER"] == "openai" and "KW_EXTRACT_MODEL" not in variables  # gpt-5.4-mini
     assert fn["MemorySize"] == 512 and fn["Timeout"] == 150
 
 
@@ -535,7 +555,7 @@ def test_alarms_reach_the_ops_channel_through_their_own_small_function(tmp_path)
     own = alarms["kw-opsalarm-errors"]
     assert own["MetricName"] == "Errors" and "AlarmActions" not in own
     assert all(a.get("AlarmActions") == [{"Ref": "Alarms04B5A0BF"}] for name, a in alarms.items()
-               if name != "kw-opsalarm-errors")
+               if name not in ("kw-opsalarm-errors", "kw-collector-extract-auth"))  # digest only
     from kwcampus import opsalarm
 
     assert opsalarm.ALARM_MARK == "MARK#alarm/"

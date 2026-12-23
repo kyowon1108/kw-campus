@@ -214,6 +214,8 @@ def run(now: datetime, table, clock, today: str, cap: int, asks: dict, fetch, as
             counts[f"sweep_{outcome}"] += 1
             if outcome in COUNTED:
                 left[str(item["source"])] -= 1
+            if not providers:  # every key failed on this one: no more pages for calls that can't be made
+                break
     table.put_item(Item={**STATE, "next": (start + len(walk)) % len(names), "left": left,
                          "walked_at": {**(state.get("walked_at") or {}), **{s: int(ts) for s in walk}}})
     if counts:

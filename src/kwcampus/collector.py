@@ -10,7 +10,7 @@ The page runs (event {"phase": "pages"}, 10 minutes after each daytime list run)
 pages instead, one per server, and pull facts out of them (extract.py). Same kill switch. The night runs
 (event {"phase": "sweep"}, every night from 22:00) read again older notices with no finished read, from the
 day's leftover requests (sweep.py; also its own switch). The archive runs (event {"phase": "archive"}, minutes
-1-7 of every ten, all day, every day) read older list pages, once, so search finds last year's notices too
+1-7 of every ten, 01:00-05:59 every night) read older list pages, once, so search finds last year's notices too
 (archive.py).
 """
 

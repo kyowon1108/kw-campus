@@ -433,7 +433,8 @@ def test_a_refused_claude_key_falls_through_to_openai_with_the_same_facts(aws, c
                                          "schema": extract.SCHEMA}
     assert payload["reasoning"] == {"effort": "low"} and payload["max_output_tokens"] == 800
     printed = capsys.readouterr().out
-    assert "ExtractAuthFail" in printed and CLAUDE_KEY not in printed and OPENAI_KEY not in printed
+    assert "extract_auth_failed" in printed and "ExtractAuthFail" not in printed  # the fallback answered: no alarm
+    assert CLAUDE_KEY not in printed and OPENAI_KEY not in printed
 
     # both providers give the same checked dict for the same answer
     original = extract.body_text(WWW_PAGE, extract._PAGES["kw-notice"].selector)
@@ -442,12 +443,13 @@ def test_a_refused_claude_key_falls_through_to_openai_with_the_same_facts(aws, c
     assert stored["extracted"] == via_claude[0]
 
 
-def test_without_a_claude_key_the_run_uses_openai_and_without_any_key_it_reads_nothing(aws):
+def test_without_a_claude_key_the_run_uses_openai_and_without_any_key_it_reads_nothing(aws, capsys):
     table = aws["public"]
     store.upsert(table, notice("kw-notice", 1001, "academic", WWW_URL))
     calls = []
     assert extract.collect(NOW, table, fetch=fetcher(calls)) == {"status": "ok", "auth_failed": 1}
     assert calls == [] and len(queue(table)) == 1
+    assert capsys.readouterr().out.count('"ExtractAuthFail": 1') == 1
     keys(aws, claude=False)
     send = openai_answer()
     assert extract.collect(NOW, table, fetch=fetcher(calls), openai_send=send)["extracted"] == 1
@@ -1031,14 +1033,14 @@ def test_with_openai_chosen_a_failing_key_falls_back_to_claude_only_if_its_key_i
     out = extract.collect(NOW + timedelta(minutes=20), table, fetch=fetcher([], {WWW_URL.replace("1001", "1002"): WWW_PAGE}),
                           openai_send=refused)
     assert out == {"status": "ok", "auth_failed": 1} and len(queue(table)) == 1  # waits for a later run
-    assert capsys.readouterr().out.count('"ExtractAuthFail": 1') == 1  # OpenAI's; no Claude key is no failure
+    assert capsys.readouterr().out.count('"ExtractAuthFail": 1') == 1  # no key left that works
 
 
-def test_the_privacy_page_names_claude_then_openai_for_the_summaries():
+def test_the_privacy_page_names_openai_then_claude_for_the_summaries():
     from kwcampus.bridge import install
 
     page = install.privacy_page()
-    assert "Anthropic의 Claude API로 만들고" in page and "OpenAI의 API" in page
+    assert "OpenAI의 API로 만들고" in page and "Anthropic의 Claude API" in page
     assert "본문만 보내고 이미지와 첨부는 보내지 않습니다" in page and f"{politeness.ASSET_GAP_S}초" in page
 
 

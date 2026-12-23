@@ -409,6 +409,7 @@ def test_page_runs_and_extraction_alarms(tmp_path):
     assert alarms["kw-collector-extract-failed"]["MetricName"] == "ExtractFail"
     assert alarms["kw-collector-extract-auth"]["MetricName"] == "ExtractAuthFail"
     assert alarms["kw-collector-extract-auth"]["Threshold"] == 1
+    assert "AlarmActions" not in alarms["kw-collector-extract-auth"]  # the morning digest only, no mail each day
     collector = str(next(p for n, p in t.find_resources("AWS::IAM::Policy").items() if n.startswith("CollectorServiceRole")))
     assert "bedrock" not in collector and "/kw/collector/*" in collector  # the API keys live under /kw/collector
     assert "bedrock" not in json.dumps(t.to_json())

@@ -122,6 +122,18 @@ def test_a_weekday_night_reads_from_the_body_pool_above_its_margin(aws, monkeypa
     assert (int(state["day_count"]), int(state["body_day_count"])) == (31, 1)  # the list count untouched
 
 
+def test_no_more_pages_are_read_once_every_key_has_failed(aws, monkeypatch, capsys):
+    monkeypatch.setattr(sweep, "sources", lambda: ["kw-notice", "alumni"])
+    table = aws["public"]
+    keys(aws, openai=False)
+    put(table, "kw-notice", 1001, WWW_URL)
+    put(table, "alumni", 90, ALUMNI_URL)
+    calls = []
+    out = go(table, calls=calls, claude=FakeClaude(error=api_error(anthropic.AuthenticationError, 401)))
+    assert out["sweep_stop"] == 1 and len(calls) == 1
+    assert capsys.readouterr().out.count('"ExtractAuthFail": 1') == 1
+
+
 def test_margins_scale_with_the_servers_page_read_cap():
     assert notice_assets.margin(extract.page_for_host("ee.kw.ac.kr")) == 1  # body pool 16
     assert notice_assets.margin(extract.page_for_host(NOTICE_HOST)) == 4  # body pool 40

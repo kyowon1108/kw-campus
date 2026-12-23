@@ -31,13 +31,15 @@ text (body_hash) and assets (assets_fp) are both unchanged makes no model call a
 file; a changed poster or file alone is read again. A title that may name people (routing.name_risk) gets
 its text read and nothing else: privacy_skip, final.
 
-The model: Claude through the Anthropic API, on AWS too since 2026-12-01 (the collector Lambda sets
-KW_EXTRACT_PROVIDER=anthropic; default claude-opus-5-5, effort low, structured output, server-side refusal
-fallback); the backfill always asks Claude. KW_EXTRACT_PROVIDER=openai picks OpenAI's Responses API instead
-(model KW_EXTRACT_MODEL, default gpt-5.4-mini, structured output, images as input_image parts). Fallback, the same both ways: when the chosen provider's key is missing, refused (401/403),
+The model: on AWS OpenAI's Responses API since 2026-12-23 (the collector Lambda sets
+KW_EXTRACT_PROVIDER=openai; model KW_EXTRACT_MODEL, default gpt-5.4-mini, structured output, images as
+input_image parts). KW_EXTRACT_PROVIDER=anthropic, the default elsewhere, picks Claude through the Anthropic API
+(default claude-opus-5-5, effort low, structured output, server-side refusal fallback); the backfill always asks
+Claude. Fallback, the same both ways: when the chosen provider's key is missing, refused (401/403),
 revoked or out of credit (Anthropic's 402, OpenAI's 429 insufficient_quota), the run goes on with the
 other provider, but only if that one's key is in SSM; without one the page stays queued for a later
-run. ExtractAuthFail counts each failing key (a fallback key that isn't there is no failure). The
+run. ExtractAuthFail counts the runs left with no working key; one failing key with a
+working fallback is only logged (extract_auth_failed). The
 images and text go to the one provider that takes the call. Both answers go through the same check
 and give the same dict.
 
@@ -130,7 +132,7 @@ DEFAULT_MODELS = {"anthropic": "claude-opus-5-5", "openai": "gpt-5.4-mini"}
 PROVIDER = os.environ.get("KW_EXTRACT_PROVIDER", "anthropic").strip().lower()
 if PROVIDER not in DEFAULT_MODELS:
     PROVIDER = "anthropic"
-# KW_EXTRACT_MODEL names the chosen provider's model; a fall-through to OpenAI uses its default.
+# KW_EXTRACT_MODEL names the chosen provider's model; a fall-through to the other uses that one's default.
 MODELS = {**DEFAULT_MODELS, PROVIDER: os.environ.get("KW_EXTRACT_MODEL") or DEFAULT_MODELS[PROVIDER]}
 KEY_PARAMS = {"anthropic": "/kw/collector/anthropic-api-key", "openai": "/kw/collector/openai-api-key"}
 _KEY_SHAPES = {"anthropic": re.compile(r"sk-ant-[A-Za-z0-9_\-]{16,400}"),
@@ -1228,7 +1230,7 @@ def _ask(providers: list[str], notice: dict, sent: str, images: tuple, asks: dic
             forget_key(provider)
             providers.pop(0)
             log("extract_auth_failed", provider=provider, status=e.status, next=providers[0] if providers else None)
-            metrics(ExtractAuthFail=1)
+    metrics(ExtractAuthFail=1)
     raise _Stop("auth_failed")
 
 
@@ -1452,8 +1454,8 @@ def _feed(table, row: dict, notice: dict, clock, today: str, cap: int, providers
 
 
 def providers_ready() -> list[str]:
-    """The providers whose key is in SSM, the chosen one first. A missing key of the chosen one is a failure;
-    the fallback's key is optional."""
+    """The providers whose key is in SSM, the chosen one first. No key at all counts as ExtractAuthFail; the
+    chosen one's alone missing is only logged."""
     providers = []
     for i, provider in enumerate(provider_order()):
         try:
@@ -1462,7 +1464,8 @@ def providers_ready() -> list[str]:
         except ModelError:
             if i == 0:
                 log("extract_auth_failed", provider=provider, status=0)
-                metrics(ExtractAuthFail=1)
+    if not providers:
+        metrics(ExtractAuthFail=1)
     return providers
 
 

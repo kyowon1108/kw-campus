@@ -25,18 +25,18 @@ COLLECT_SCHEDULE = "cron(0/20 9-18 ? * MON-FRI *)"
 # before (에브리타임, 2026-11). No weekend run: none of the first 309 notices was posted on a weekend.
 EXTRA_COLLECT_SCHEDULES = {"CollectEveningSchedule": ("kw-collector-evening", "cron(0 21 ? * MON-FRI *)")}
 # Ten minutes after each daytime list run: read queued notice pages (one per server, from the day's
-# spare requests) and pull facts out of them with Claude, OpenAI only as the fallback (extract.py).
+# spare requests) and pull facts out of them with OpenAI, Claude only as the fallback (extract.py).
 PAGES_SCHEDULE = "cron(10/20 9-18 ? * MON-FRI *)"
 # Every night, weekends too, 22:00-23:40 KST every 20 minutes: the sweep reads again older notices with no
 # finished read (sweep.py), from what the day left each server after its last list run (21:00).
 SWEEP_SCHEDULE = "cron(0/20 22-23 ? * * *)"
-# All day, every day, every minute 1-7 of every ten: the archive reads older list pages once, two rounds 30 s
-# apart, one page per server a round, so search finds last year's notices (archive.py). Every other run that
-# asks a server's gate (list, page, sweep, campus, rule watch) starts on a minute ending in 0, and no archive
-# request starts from minute 8, so the collector (concurrency 1) is free by then. Once every board is done a
-# run is one DynamoDB query.
+# Every night 01:00-05:59 KST (archive.RUN_HOURS), every minute 1-7 of every ten: the archive reads older list pages once, two rounds 30 s
+# apart, one page per server a round, so search finds last year's notices (archive.py). At night only: no other
+# collector run (concurrency 1) starts then. All day long, a list run over a minute (www's second request, 61 s
+# after the first) met the next minute's archive run and kw-collector-throttles fired five times a weekday.
+# Every board was done by 2026-12-23: now a run is one DynamoDB query, kept for boards added later.
 ARCHIVE_SCHEDULES = {"CollectArchiveSchedule": (
-    "kw-collector-archive", "cron(" + ",".join(f"{t * 10 + 1}-{t * 10 + 7}" for t in range(6)) + " * ? * * *)")}
+    "kw-collector-archive", "cron(" + ",".join(f"{t * 10 + 1}-{t * 10 + 7}" for t in range(6)) + " 1-5 ? * * *)")}
 # Weekdays 07:30 KST: cafeteria menu / academic calendar refresh (0-2 www requests a run).
 CAMPUS_SCHEDULE = "cron(30 7 ? * MON-FRI *)"
 # Weekdays 08:30 KST: D-3 / D-1 reminders under announced notices (reminders.py).
@@ -172,11 +172,11 @@ class KwCampusStack(cdk.Stack):
         # retries=0: a failed or slow run must not hit the school's servers again a minute later.
         # One at a time: a manual run can never overlap a scheduled one (the 60 s gap holds), and a
         # run held back by that is dropped after 5 minutes instead of retried for hours.
-        # The page runs extract with Claude (KW_EXTRACT_MODEL unset: extract's default claude-opus-5-5; OpenAI only
-        # when the Anthropic key fails) and read
+        # The page runs extract with OpenAI (KW_EXTRACT_MODEL unset: extract's default gpt-5.4-mini; Claude only
+        # when the OpenAI key fails: the cheaper one first, the owner's call, 2026-12-23) and read
         # a notice's images and files too (notice_assets: up to 60 s, inside the 150 s): 512 MB for parsing a
         # 15 MB PDF or HWP and sending 4 MB of images, as on the bridge, which reads the same files.
-        collector = fn("Collector", "kwcampus.collector.handler", 150, {"KW_EXTRACT_PROVIDER": "anthropic"}, memory=512,
+        collector = fn("Collector", "kwcampus.collector.handler", 150, {"KW_EXTRACT_PROVIDER": "openai"}, memory=512,
                        retries=0, concurrency=1, max_event_age=cdk.Duration.minutes(5))
         dispatcher = fn("Dispatcher", "kwcampus.dispatcher.handler", 30, {"KW_DISCORD_QUEUE_URL": queue.queue_url})
         sender = fn("DiscordSender", "kwcampus.discord.handler", 60)
@@ -487,7 +487,9 @@ class KwCampusStack(cdk.Stack):
         for f in (collector, dispatcher, sender, interactions, campus, public_mcp, bridge, bridge_result, bridge_ws,
                   reminders):
             alarm(f"{f.node.id.lower()}-errors", f.metric_errors(period=five_min))
-        for f in (collector, bridge, bridge_result, interactions):
+        # Not the collector: it runs one at a time on purpose, a held-back run is retried by Lambda for 5 minutes,
+        # and kw-collector-heartbeat tells when the list runs really stop.
+        for f in (bridge, bridge_result, interactions):
             alarm(f"{f.node.id.lower()}-throttles", f.metric_throttles(period=five_min))
         # the #운영 functions: a digest or a watch run that failed (the digest then never arrives)
         for f in (ops_digest, rule_watch):
@@ -582,9 +584,11 @@ class KwCampusStack(cdk.Stack):
         # notice pages the model couldn't read (model errors, broken answers, a board's page layout changed)
         alarm("collector-extract-failed", cw.Metric(namespace="KwCampus", metric_name="ExtractFail",
                                                     statistic="Sum", period=cdk.Duration.hours(6)), threshold=3)
-        # a model key (Anthropic or OpenAI) is missing, refused or revoked with no working fallback: extraction is stopped until a human fixes it
+        # no model key works (the chosen provider's and the fallback's both missing, refused or out of credit): notices
+        # are still collected and announced, only their facts wait. Not urgent, and it would fire again every day
+        # until a key is replaced: no mail, no #운영 line of its own; the morning digest counts it (opsdigest.py).
         alarm("collector-extract-auth", cw.Metric(namespace="KwCampus", metric_name="ExtractAuthFail",
-                                                  statistic="Sum", period=cdk.Duration.hours(1)))
+                                                  statistic="Sum", period=cdk.Duration.hours(1)), notify=False)
         # a collector failure the handler swallows so the other boards still run (main_error, <board>_error):
         # Lambda Errors stays 0 for those, so they count here
         alarm("collector-code-error", cw.Metric(namespace="KwCampus", metric_name="CollectorCodeError",

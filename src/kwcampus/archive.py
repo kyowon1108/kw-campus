@@ -8,9 +8,9 @@ Discord, no reminder or extraction ever sees it: rows live under their own parti
 dispatcher, the sweep, the page runs and latest() never query. Only search (public_data.search) and get()
 add them, marked archived.
 
-Runs as the collector's "archive" phase (infra: every minute 1-7 of every ten, all day); each run stays about
-50 s and asks each server again as soon as its gate opens, every 30 s (GAP: the owner's call, 2026-12-02). Every other run on these servers starts on
-a minute ending in 0, and no archive request starts from minute 8, so the collector (concurrency 1) is free then. Each request asks the server's gate (pool "archive": its own day count, a 30 s gap, the same
+Runs as the collector's "archive" phase (infra: RUN_HOURS every night, every minute 1-7 of every ten); each run stays about
+50 s and asks each server again as soon as its gate opens, every 30 s (GAP: the owner's call, 2026-12-02). No other collector run starts in those
+hours, and no archive request starts from minute 8, so the collector (concurrency 1) is free for the others. Each request asks the server's gate (pool "archive": its own day count, a 30 s gap, the same
 cool-down and off switch), so a server sees at most two archive requests a minute and only while no
 collector needs it. A hard block (403, 429, a challenge) is recorded on that gate and pauses the archive there
 for PAUSE; a transient failure pauses only the archive (SOFT_PAUSE_START doubling), never the collectors. Same kill switch as the collector. A board is done when a page brings
@@ -56,12 +56,13 @@ SOFT_PAUSE_MAX = timedelta(hours=6)
 TRANSIENT = frozenset({"transport_failure", "server_error", "slow"})
 FAILS_TO_END = 3  # empty or broken pages in a row before a board counts as ended
 MAX_ERRORS = 5  # a board whose step keeps raising is left alone after this many
-DAILY_CAP = 1200  # archive requests a server a day: a safety stop (two a minute, 7 minutes in 10, is 2016)
+DAILY_CAP = 1200  # archive requests a server a day: a safety stop (two a minute, 7 minutes in 10, five hours, is 420)
 GAP = timedelta(seconds=30)  # between two archive requests to one server (the owner's call, 2026-12-02)
 RUN_S = 50  # a run (one a minute) keeps asking for this long; the next one starts at the next minute
 POLL_S = 2  # how often a run looks again while every gate is still closed
 MAX_LOOPS = 200  # a safety stop for a run whose clock doesn't move
-QUIET_FROM_MINUTE = 8  # of every ten: no archive request starts from here until the next list run is over
+RUN_HOURS = (1, 5)  # KST, first and last hour of the nightly schedule (infra ARCHIVE_SCHEDULES)
+QUIET_FROM_MINUTE = 8  # of every ten: no archive request starts from here (infra starts runs on minutes 1-7)
 MAX_PAGES = 1500  # a safety stop for a board whose pages never end (logged)
 
 

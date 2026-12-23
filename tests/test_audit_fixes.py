@@ -356,14 +356,14 @@ def test_privacy_names_the_request_log_reports_breaker_and_backups():
     assert breaker.startswith(f"{store.BREAKER_OPEN_S // 60}분")
     assert "초대 코드별" in next(k for k in rows if k.startswith("기기별·초대 코드별 요청 수"))
     assert "35일" in page and "기기·연결한 앱·초대 코드 기록에는 백업을 두지 않으며" in page
-    assert "시행일: 2026년 12월 1일" in page and "2026-12-01" in page.split("<h3>9.")[1]
+    assert "시행일: 2026년 12월 23일" in page and "2026-12-01" in page.split("<h3>9.")[1]
 
 
-def test_privacy_section_4_puts_claude_first_and_openai_as_the_fallback():
+def test_privacy_section_4_puts_openai_first_and_claude_as_the_fallback():
     section = install.privacy_page().split("<h3>4.")[1].split("<h3>5.")[0]
     summary = next(li for li in section.split("<li>") if li.startswith("<b>공지 요약"))
-    assert summary.index("Anthropic") < summary.index("OpenAI")
-    assert "Claude를 쓸 수 없을 때만 OpenAI" in summary and "일부는 Anthropic" not in summary
+    assert summary.index("OpenAI") < summary.index("Anthropic")
+    assert "OpenAI를 쓸 수 없을 때만 Anthropic" in summary and "일부는 Anthropic" not in summary
 
 
 # --- 9. bridge instructions ----------------------------------------------------------------------------

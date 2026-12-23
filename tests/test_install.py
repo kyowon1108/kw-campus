@@ -190,7 +190,7 @@ def test_privacy_page_tells_the_archive_as_the_code_runs_it():
     para = page.split("<b>지난 공지 보관(한 번만)</b>")[1].split("</p>")[0]
     assert archive.GAP == __import__("datetime").timedelta(seconds=30) and archive.DAILY_CAP == 1200
     for needed in ("2쪽부터", f"{archive.SINCE.year}년 {archive.SINCE.month}월", "제목·게시일·부서·링크만",
-                   "본문과 첨부는 열지 않습니다", "요일·시간과 관계없이", f"1~{archive.QUIET_FROM_MINUTE - 1}분",
+                   "본문과 첨부는 열지 않습니다", "매일 새벽 1시부터 6시 전까지", f"1~{archive.QUIET_FROM_MINUTE - 1}분",
                    f"{int(archive.GAP.total_seconds())}초 이상", f"하루 {archive.DAILY_CAP}번",
                    f"{archive.PAUSE.days}일 쉽니다", f"{ARCHIVE_KEEP.days // 365}년 동안", "다시 읽지 않습니다"):
         assert needed in para, needed
